@@ -330,7 +330,7 @@ def test_release_please_workflow_is_scoped_to_main_prs() -> None:
     # Exact steps prohibit added merge, tag, release, or publication commands.
     assert [{key: value for key, value in mapping(item).items() if key != "name"} for item in items] == [
         {
-            "uses": "googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7",
+            "uses": "googleapis/release-please-action@551209b7dd10cb61b2fbcdce28aa097d1e689759",
             "with": {
                 "token": "${{ github.token }}",
                 "target-branch": "main",
