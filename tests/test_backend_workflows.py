@@ -25,9 +25,9 @@ GATES: Final = ("qualification", "binding", "pipeline")
 UPLOADS: Final = tuple(f"upload_{name}" for name in ("candidate", "binding", "pipeline", "log", "cleanup"))
 CHECKOUT_ACTION: Final = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
 SETUP_PYTHON_ACTION: Final = "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97"
-UPLOAD_ACTION: Final = "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a"
-DOWNLOAD_ACTION: Final = "actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c"
-PUBLISH_ACTION: Final = "pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33"
+UPLOAD_ACTION: Final = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+DOWNLOAD_ACTION: Final = "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333"
+PUBLISH_ACTION: Final = "pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086"
 YamlValue = str | list["YamlValue"] | dict[str, "YamlValue"]
 
 
@@ -330,7 +330,7 @@ def test_release_please_workflow_is_scoped_to_main_prs() -> None:
     # Exact steps prohibit added merge, tag, release, or publication commands.
     assert [{key: value for key, value in mapping(item).items() if key != "name"} for item in items] == [
         {
-            "uses": "googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7",
+            "uses": "googleapis/release-please-action@551209b7dd10cb61b2fbcdce28aa097d1e689759",
             "with": {
                 "token": "${{ github.token }}",
                 "target-branch": "main",
