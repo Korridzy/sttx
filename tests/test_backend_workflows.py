@@ -27,7 +27,7 @@ CHECKOUT_ACTION: Final = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba9
 SETUP_PYTHON_ACTION: Final = "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97"
 UPLOAD_ACTION: Final = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
 DOWNLOAD_ACTION: Final = "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333"
-PUBLISH_ACTION: Final = "pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33"
+PUBLISH_ACTION: Final = "pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086"
 YamlValue = str | list["YamlValue"] | dict[str, "YamlValue"]
 
 
