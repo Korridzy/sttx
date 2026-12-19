@@ -59,8 +59,8 @@ def test_fingerprint_when_identity_inputs_change(tmp_path: Path, mutation: str, 
     path = root / ("src/sttx/backend_contract.py" if mutation == "contract" else "pyproject.toml")
     text = path.read_text()
     replacements = {
-        "order": ('"sherpa-onnx==1.13.8",\n    "sherpa-onnx-bin==1.13.8",',
-                  '"sherpa-onnx-bin==1.13.8",\n    "sherpa-onnx==1.13.8",'),
+        "order": ('"sherpa-onnx==2.0.1",\n    "sherpa-onnx-bin==2.0.1",',
+                  '"sherpa-onnx-bin==2.0.1",\n    "sherpa-onnx==2.0.1",'),
         "metadata": (f'version = "{__version__}"', 'version = "9.9.9"'),
         "dependency": ("numpy==2.4.6", "numpy==2.4.7"),
         "contract": (f"PROBE_VERSION: Final = {PROBE_VERSION}", f"PROBE_VERSION: Final = {PROBE_VERSION + 1}"),
