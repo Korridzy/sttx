@@ -9,7 +9,7 @@ import shutil
 import signal
 import tempfile
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from multiprocessing.queues import Queue
 from pathlib import Path
@@ -34,6 +34,10 @@ from .backend_contract import (
     SILERO_FILENAME as SILERO_FILENAME,
     SILERO_SHA256 as SILERO_SHA256,
     SILERO_URL as SILERO_URL,
+    DIARIZATION_EMBEDDINGS as DIARIZATION_EMBEDDINGS,
+    DIARIZATION_SEGMENTATION as DIARIZATION_SEGMENTATION,
+    PinnedAsset as PinnedAsset,
+    SpeakerModel as SpeakerModel,
 )
 DOWNLOAD_TIMEOUT_SECONDS: Final = 60.0
 
@@ -51,6 +55,7 @@ class SnapshotDownloader(Protocol):
 
 
 SileroDownloader = Callable[[Path], None]
+UrlDownloader = Callable[[str, Path], None]
 ModelSource: TypeAlias = Literal[
     "explicit",
     "cache",
@@ -61,6 +66,10 @@ ModelSource: TypeAlias = Literal[
 BundleWire: TypeAlias = tuple[str, str, str, str, str, ModelSource]
 BundleMessage: TypeAlias = (
     tuple[Literal["ok"], BundleWire] | tuple[Literal["error"], str]
+)
+DiarizationWire: TypeAlias = tuple[str, str, ModelSource]
+DiarizationMessage: TypeAlias = (
+    tuple[Literal["ok"], DiarizationWire] | tuple[Literal["error"], str]
 )
 
 
@@ -83,8 +92,20 @@ class ModelBundle:
     source: ModelSource = "unknown"
 
 
+@dataclass(frozen=True, slots=True)
+class DiarizationAssets:
+    segmentation: Path
+    embedding: Path
+    speaker_model: SpeakerModel
+    source: ModelSource = "unknown"
+
+
 def _default_silero_path() -> Path:
     return Path.home() / ".cache" / "sttx" / SILERO_FILENAME
+
+
+def _default_diarization_dir() -> Path:
+    return Path.home() / ".cache" / "sttx" / "diarization"
 
 
 def resolve_bundle(
@@ -140,10 +161,11 @@ def resolve_bundle(
         parakeet_source = "download"
 
     silero_path = _silero_cache_path or _default_silero_path()
-    silero, silero_source = _resolve_silero(
+    silero, silero_source = _resolve_pinned_file(
         silero_path,
         _silero_downloader or _download_silero,
         _silero_expected_sha256,
+        label="Silero",
         staging_token=_staging_token,
     )
     source: ModelSource = (
@@ -262,6 +284,198 @@ def _bundle_from_message(message: BundleMessage) -> ModelBundle:
             assert_never(unreachable)
 
 
+def resolve_diarization_assets(
+    speaker_model: SpeakerModel,
+    model_dir: Path | None = None,
+    *,
+    _cache_dir: Path | None = None,
+    _downloader: UrlDownloader | None = None,
+    _expected_sha256: Mapping[str, str] | None = None,
+    _staging_token: str | None = None,
+) -> DiarizationAssets:
+    segmentation, embedding = _diarization_pins(speaker_model)
+    if model_dir is not None:
+        # The selected embedding is checked first, so a directory that holds only
+        # the other configuration's file is reported as missing the one asked for.
+        embedding_path = _require_asset(model_dir / embedding["filename"])
+        return DiarizationAssets(
+            segmentation=_require_asset(model_dir / segmentation["filename"]),
+            embedding=embedding_path,
+            speaker_model=speaker_model,
+            source="explicit",
+        )
+
+    cache_dir = _cache_dir or _default_diarization_dir()
+    download = _downloader or _download_url
+    expected = _expected_sha256 or {}
+
+    def resolve(asset: PinnedAsset) -> tuple[Path, Literal["cache", "download"]]:
+        filename = asset["filename"]
+        return _resolve_pinned_file(
+            cache_dir / filename,
+            lambda staging: download(asset["url"], staging),
+            expected.get(filename, asset["sha256"]),
+            label="diarization asset",
+            staging_token=_staging_token,
+        )
+
+    segmentation_path, segmentation_source = resolve(segmentation)
+    embedding_path, embedding_source = resolve(embedding)
+    return DiarizationAssets(
+        segmentation=segmentation_path,
+        embedding=embedding_path,
+        speaker_model=speaker_model,
+        source=(
+            segmentation_source
+            if segmentation_source == embedding_source
+            else "cache+download"
+        ),
+    )
+
+
+def diarization_assets_cached(
+    speaker_model: SpeakerModel,
+    *,
+    _cache_dir: Path | None = None,
+    _expected_sha256: Mapping[str, str] | None = None,
+) -> bool:
+    cache_dir = _cache_dir or _default_diarization_dir()
+    expected = _expected_sha256 or {}
+    return all(
+        _sha256_matches(
+            cache_dir / asset["filename"],
+            expected.get(asset["filename"], asset["sha256"]),
+        )
+        for asset in _diarization_pins(speaker_model)
+    )
+
+
+def _diarization_pins(speaker_model: SpeakerModel) -> tuple[PinnedAsset, PinnedAsset]:
+    # Only the selected embedding pin is read; the other configuration's
+    # url and file are never touched.
+    return DIARIZATION_SEGMENTATION, DIARIZATION_EMBEDDINGS[speaker_model]
+
+
+def _resolve_diarization_worker(
+    messages: Queue[DiarizationMessage],
+    token: str,
+    speaker_model: SpeakerModel,
+    cache_dir: Path,
+) -> None:
+    handler = _make_worker_signal_handler()
+    _ = signal.signal(signal.SIGTERM, handler)
+    _ = signal.signal(signal.SIGINT, handler)
+    try:
+        assets = resolve_diarization_assets(
+            speaker_model,
+            _cache_dir=cache_dir,
+            _staging_token=token,
+        )
+    except ModelEnvironmentError as error:
+        messages.put(("error", str(error)))
+        return
+    paths: DiarizationWire = (
+        str(assets.segmentation),
+        str(assets.embedding),
+        assets.source,
+    )
+    messages.put(("ok", paths))
+
+
+def resolve_diarization_assets_cancellable(
+    speaker_model: SpeakerModel,
+    model_dir: Path | None = None,
+    *,
+    _worker: Callable[
+        [Queue[DiarizationMessage], str, SpeakerModel, Path], None
+    ] = _resolve_diarization_worker,
+    _cache_dir: Path | None = None,
+) -> DiarizationAssets:
+    if model_dir is not None:
+        return resolve_diarization_assets(speaker_model, model_dir)
+    cache_dir = _cache_dir or _default_diarization_dir()
+    if diarization_assets_cached(speaker_model, _cache_dir=cache_dir):
+        segmentation, embedding = _diarization_pins(speaker_model)
+        return DiarizationAssets(
+            segmentation=cache_dir / segmentation["filename"],
+            embedding=cache_dir / embedding["filename"],
+            speaker_model=speaker_model,
+            source="cache",
+        )
+    context = multiprocessing.get_context("spawn")
+    messages: Queue[DiarizationMessage] = context.Queue()
+    token = secrets.token_hex(8)
+    process = context.Process(
+        target=_worker,
+        args=(messages, token, speaker_model, cache_dir),
+    )
+    try:
+        process.start()
+        while process.is_alive():
+            try:
+                message = messages.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            # The result can arrive before the worker finishes interpreter shutdown.
+            process.join(timeout=5)
+            return _diarization_assets_from_message(message, speaker_model, cache_dir)
+        try:
+            return _diarization_assets_from_message(
+                messages.get_nowait(), speaker_model, cache_dir,
+            )
+        except queue.Empty as error:
+            raise ModelEnvironmentError(
+                path=cache_dir,
+                reason=f"diarization asset acquisition process exited {process.exitcode}",
+            ) from error
+    finally:
+        try:
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=5)
+            if process.is_alive():
+                process.kill()
+                process.join(timeout=5)
+            # As in resolve_bundle_cancellable, a cleanup failure replaces active
+            # cancellation so incomplete cleanup is never reported as clean.
+            if process.is_alive():
+                raise ModelEnvironmentError(
+                    path=cache_dir,
+                    reason="diarization asset staging cleanup is incomplete after SIGKILL",
+                )
+            try:
+                for asset in _diarization_pins(speaker_model):
+                    pattern = f".{asset['filename']}.{token}.*.tmp"
+                    for staging in cache_dir.glob(pattern):
+                        _ = staging.unlink()
+            except OSError as error:
+                raise ModelEnvironmentError(
+                    path=cache_dir,
+                    reason=f"cannot complete diarization asset staging cleanup: {error}",
+                ) from error
+        finally:
+            messages.close()
+
+
+def _diarization_assets_from_message(
+    message: DiarizationMessage,
+    speaker_model: SpeakerModel,
+    cache_dir: Path,
+) -> DiarizationAssets:
+    match message:
+        case ("ok", (segmentation, embedding, source)):
+            return DiarizationAssets(
+                Path(segmentation),
+                Path(embedding),
+                speaker_model,
+                source,
+            )
+        case ("error", reason):
+            raise ModelEnvironmentError(path=cache_dir, reason=reason)
+        case _ as unreachable:
+            assert_never(unreachable)
+
+
 def _download_snapshot(
     *,
     repo_id: str,
@@ -325,7 +539,7 @@ def _is_readable_asset(path: Path) -> bool:
         return False
 
 
-def _silero_matches(path: Path, expected_sha256: str) -> bool:
+def _sha256_matches(path: Path, expected_sha256: str) -> bool:
     if not _is_readable_asset(path):
         return False
     try:
@@ -335,14 +549,15 @@ def _silero_matches(path: Path, expected_sha256: str) -> bool:
         return False
 
 
-def _resolve_silero(
+def _resolve_pinned_file(
     final_path: Path,
-    downloader: SileroDownloader,
+    downloader: Callable[[Path], None],
     expected_sha256: str,
     *,
+    label: str,
     staging_token: str | None = None,
 ) -> tuple[Path, Literal["cache", "download"]]:
-    if _silero_matches(final_path, expected_sha256):
+    if _sha256_matches(final_path, expected_sha256):
         return final_path, "cache"
 
     try:
@@ -360,7 +575,7 @@ def _resolve_silero(
     except OSError as error:
         raise ModelEnvironmentError(
             path=final_path,
-            reason=f"cannot allocate Silero staging file: {error}",
+            reason=f"cannot allocate {label} staging file: {error}",
         ) from error
 
     staging = Path(raw_staging)
@@ -370,17 +585,17 @@ def _resolve_silero(
             staged_file.flush()
             os.fsync(staged_file.fileno())
         _require_asset(staging)
-        if not _silero_matches(staging, expected_sha256):
+        if not _sha256_matches(staging, expected_sha256):
             raise ModelEnvironmentError(
                 path=staging,
-                reason=f"Silero SHA-256 mismatch: expected {expected_sha256}",
+                reason=f"{label} SHA-256 mismatch: expected {expected_sha256}",
             )
         os.replace(staging, final_path)
         return final_path, "download"
     except OSError as error:
         raise ModelEnvironmentError(
             path=final_path,
-            reason=f"Silero acquisition failed: {error}",
+            reason=f"{label} acquisition failed: {error}",
         ) from error
     finally:
         try:
@@ -388,13 +603,17 @@ def _resolve_silero(
         except OSError as error:
             raise ModelEnvironmentError(
                 path=staging,
-                reason=f"cannot clean Silero staging file: {error}",
+                reason=f"cannot clean {label} staging file: {error}",
             ) from error
 
 
 def _download_silero(destination: Path) -> None:
+    _download_url(SILERO_URL, destination)
+
+
+def _download_url(url: str, destination: Path) -> None:
     with urllib.request.urlopen(  # noqa: S310
-        SILERO_URL,
+        url,
         timeout=DOWNLOAD_TIMEOUT_SECONDS,
     ) as response:
         with destination.open("wb") as output:
