@@ -55,6 +55,15 @@ does not establish equivalence for every input, model, or execution environment.
 - Native diagnostics from the diarization worker are suppressed. A model file
   of the wrong kind that terminates native code surfaces only as a worker exit
   in `error: diarization failed: ...`, without the native explanation.
+- Terminal Ctrl+C sends SIGINT to the whole process group. Just after the
+  `diarize` stage starts, while its worker is starting, it can print a truncated
+  Python traceback from multiprocessing's spawn bootstrap before
+  `error: cancelled by SIGINT`. Exit code 130 is preserved, stdout stays empty,
+  the temporary WAV is removed, and no process is left. Sending SIGINT or
+  SIGTERM to the `sttx` process alone, or pressing Ctrl+C during inference,
+  prints nothing extra. The diarization worker resets SIGINT and silences
+  stderr only after its target starts; the model download workers install
+  their signal handlers inside their worker functions too.
 
 ## Evidence boundaries
 
