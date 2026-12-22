@@ -6,10 +6,11 @@ import os
 import signal
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import TracebackType
+from typing import Never
 
 import pytest
 
@@ -26,7 +27,10 @@ from sttx.asr_events import (
     VadSegmentReady,
     WordCountUpdated,
 )
-from sttx.model import ModelBundle, ModelEnvironmentError
+from sttx.asr import SpeakerTurn
+from sttx.backend_contract import SpeakerModel
+from sttx.diarization import DiarizationError, DiarizationProgress
+from sttx.model import DiarizationAssets, ModelBundle, ModelEnvironmentError
 from sttx.output import OutputPathError, OutputPaths, Segment, Transcript, write_outputs
 from sttx.cli import RunnerDependencies
 
@@ -84,6 +88,14 @@ def _transcript(text: str = "Привет мир") -> Transcript:
     )
 
 
+def _unexpected_dependency(
+    *_args: SpeakerModel | Path | None | FakePreparedAudio | ModelBundle | DiarizationAssets,
+    **_kwargs: int | None | DiarizationProgress | FakeRecognizer | FakeVad
+    | ActivityCallback | Sequence[SpeakerTurn],
+) -> Never:
+    raise AssertionError("unexpected pipeline dependency")
+
+
 def _fake_transcribe(
     _audio: FakePreparedAudio,
     *,
@@ -91,8 +103,10 @@ def _fake_transcribe(
     vad: FakeVad,
     progress: Callable[[int, int], None] | None = None,
     activity: ActivityCallback | None = None,
+    speaker_turns: Sequence[SpeakerTurn] | None = None,
 ) -> Transcript:
     del recognizer, vad, progress, activity
+    assert speaker_turns is None
     return _transcript()
 
 
@@ -108,6 +122,8 @@ def _fake_dependencies(
         make_recognizer=FakeRecognizer,
         make_vad=FakeVad,
         transcribe=_fake_transcribe,
+        resolve_diarization=_unexpected_dependency,
+        diarize=_unexpected_dependency,
     )
 
 
@@ -118,6 +134,242 @@ def _discard_outputs(
     timestamps: bool = False,
 ) -> None:
     del transcript, paths, timestamps
+
+
+@pytest.mark.parametrize(("args", "error"), [
+    (["--diarize", "--speaker-model", "bogus"], "invalid choice"),
+    (["--speaker-model", "titanet-small"], "--speaker-model requires --diarize"),
+    (["--num-speakers", "2"], "--num-speakers requires --diarize"),
+    (["--diarization-model-dir", "D"], "--diarization-model-dir requires --diarize"),
+    (["--diarize", "--num-speakers", "0"], "--num-speakers must be at least 1"),
+    (["--diarize", "--num-speakers", "x"], "invalid int value"),
+    (["--diarize", "--model-dir", "X"], "--model-dir with --diarize requires --diarization-model-dir"),
+])
+def test_invalid_diarization_options_call_no_dependencies(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], args: list[str], error: str,
+) -> None:
+    from sttx.cli import run
+
+    media = tmp_path / "clip.wav"
+    media.touch()
+    deps: RunnerDependencies[FakePreparedAudio, FakeRecognizer, FakeVad] = RunnerDependencies(
+        normalize_media=_unexpected_dependency,
+        resolve_bundle=_unexpected_dependency,
+        make_recognizer=_unexpected_dependency,
+        make_vad=_unexpected_dependency,
+        transcribe=_unexpected_dependency,
+        resolve_diarization=_unexpected_dependency,
+        diarize=_unexpected_dependency,
+    )
+    assert run([str(media), *args], _dependencies=deps, _cwd=tmp_path) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("usage: sttx")
+    assert error in captured.err.splitlines()[-1]
+
+
+_TURNS = (SpeakerTurn(0, .4, 7), SpeakerTurn(.4, .8, 5), SpeakerTurn(.8, 1, 7))
+_SPEECH = Transcript("en", 1, (
+    Segment(0, 0, .4, "Keep this private", 0),
+    Segment(1, .4, 1, "And this too", 1),
+))
+
+
+def _diarization_dependencies(
+    root: Path,
+    events: list[str],
+    *,
+    turns: tuple[SpeakerTurn, ...] = _TURNS,
+    transcript: Transcript = _SPEECH,
+    failure: ModelEnvironmentError | DiarizationError | None = None,
+) -> RunnerDependencies[FakePreparedAudio, FakeRecognizer, FakeVad]:
+    prepared = FakePreparedAudio(root / "normalized.wav", 16_000)
+    bundle = _bundle(root)
+
+    def normalize(_path: Path) -> FakePreparedAudio:
+        events.append("normalize")
+        return prepared
+
+    def resolve_bundle(_directory: Path | None) -> ModelBundle:
+        events.append("resolve_bundle")
+        return bundle
+
+    def resolve(model: SpeakerModel, directory: Path | None) -> DiarizationAssets:
+        events.append(f"resolve_diarization:{model}:{directory}")
+        if isinstance(failure, ModelEnvironmentError):
+            raise failure
+        return DiarizationAssets(root / "seg", root / model, model, "cache")
+
+    def make_recognizer(bundle: ModelBundle) -> FakeRecognizer:
+        events.append("make_recognizer")
+        return FakeRecognizer(bundle)
+
+    def make_vad(bundle: ModelBundle) -> FakeVad:
+        events.append("make_vad")
+        return FakeVad(bundle)
+
+    def diarize(
+        audio: FakePreparedAudio, assets: DiarizationAssets, *,
+        num_speakers: int | None, progress: DiarizationProgress | None = None,
+    ) -> tuple[SpeakerTurn, ...]:
+        assert audio is prepared and not prepared.cleaned
+        events.append(f"diarize:{assets.speaker_model}:{num_speakers}")
+        if isinstance(failure, DiarizationError):
+            raise failure
+        if progress is not None:
+            for done in range(1, 77):
+                progress(done, 76)
+        return turns
+
+    def transcribe(
+        audio: FakePreparedAudio, *, recognizer: FakeRecognizer, vad: FakeVad,
+        progress: Callable[[int, int], None] | None = None,
+        activity: ActivityCallback | None = None,
+        speaker_turns: Sequence[SpeakerTurn] | None = None,
+    ) -> Transcript:
+        assert audio is prepared and not prepared.cleaned
+        del progress, activity
+        assert recognizer.bundle is bundle and vad.bundle is bundle
+        assert speaker_turns is turns
+        events.append("transcribe")
+        return transcript
+
+    return RunnerDependencies(
+        normalize_media=normalize, resolve_bundle=resolve_bundle,
+        make_recognizer=make_recognizer, make_vad=make_vad, transcribe=transcribe,
+        resolve_diarization=resolve, diarize=diarize,
+    )
+
+
+@pytest.mark.parametrize(("options", "model", "directory", "count"), [
+    ([], "titanet-small", None, None),
+    (["--speaker-model", "eres2net-base", "--diarization-model-dir", "D",
+      "--num-speakers", "3", "--model-dir", "X"], "eres2net-base", Path("D"), 3),
+])
+def test_diarization_order_and_turn_handoff(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], options: list[str],
+    model: SpeakerModel, directory: Path | None, count: int | None,
+) -> None:
+    from sttx.cli import run
+
+    events: list[str] = []
+    media = tmp_path / "clip.wav"
+    media.touch()
+
+    def write(transcript: Transcript, paths: OutputPaths, *, timestamps: bool = False) -> None:
+        assert capsys.readouterr().err == ""
+        events.append("write")
+        write_outputs(transcript, paths, timestamps=timestamps)
+
+    assert run([str(media), "--diarize", "-d", str(tmp_path), *options],
+               _dependencies=_diarization_dependencies(tmp_path, events),
+               _write_outputs=write) == 0
+    assert events == [
+        "normalize", "resolve_bundle", f"resolve_diarization:{model}:{directory}",
+        "make_recognizer", "make_vad", f"diarize:{model}:{count}", "transcribe", "write",
+    ]
+    assert capsys.readouterr().out == f"{tmp_path}/clip.json\n{tmp_path}/clip.txt\n"
+
+
+@pytest.mark.parametrize(("failure", "code"), [
+    (ModelEnvironmentError(Path("seg"), "missing"), 1),
+    (DiarizationError("worker failed"), 2),
+])
+def test_diarization_failures_map_to_exit_codes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    failure: ModelEnvironmentError | DiarizationError, code: int,
+) -> None:
+    from sttx.cli import run
+
+    media = tmp_path / "clip.wav"
+    media.touch()
+    deps = _diarization_dependencies(tmp_path, [], failure=failure)
+    assert run([str(media), "--diarize"], _dependencies=deps, _cwd=tmp_path) == code
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == f"error: {failure}\n"
+
+
+@pytest.mark.parametrize("mode", ["-v", "--debug"])
+def test_diarization_progress_and_private_diagnostics(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], mode: str,
+) -> None:
+    from sttx.cli import run
+
+    media = tmp_path / "clip.wav"
+    media.touch()
+    args = [str(media), "--diarize", "--num-speakers", "2", mode, "--log-format", "json"]
+    assert run(args, _dependencies=_diarization_dependencies(tmp_path, []), _cwd=tmp_path) == 0
+    stderr = capsys.readouterr().err
+    assert _SPEECH.text not in stderr
+    assert all(segment.text not in stderr for segment in _SPEECH.segments)
+    records: list[dict[str, str | int | float | None]] = [
+        json.loads(line) for line in stderr.splitlines()
+    ]
+    stage = [r for r in records if r.get("stage") == "diarize" or r["event"] == "diarize_progress"]
+    if mode == "--debug":
+        config, = [r for r in records if r["event"] == "configuration"]
+        assert config["diarize"] is True
+        assert config["speaker_model"] == "titanet-small"
+        assert config["num_speakers"] == 2
+        assert config["diarization_model_dir_path"] is None
+        assert [r["source"] for r in records if r["event"] == "diarization_model_source"] == ["cache"]
+        assets = {r["asset_name"]: r["asset_path"] for r in records if r["event"] == "model_asset"}
+        assert assets["segmentation"] == str(tmp_path / "seg")
+        assert assets["speaker_embedding"] == str(tmp_path / "titanet-small")
+        assert stage.pop()["event"] == "stage_duration"
+    assert [r["event"] for r in stage] == [
+        "stage_started", *(["diarize_progress"] * 10), "diarization_completed",
+    ]
+    assert stage[0]["speaker_model"] == "titanet-small"
+    assert stage[0]["num_speakers"] == 2
+    assert [r["processed_chunks"] for r in stage[1:-1]] == [8, 16, 23, 31, 38, 46, 54, 61, 69, 76]
+    assert all(r["total_chunks"] == 76 for r in stage[1:-1])
+    assert [r["percent"] for r in stage[1:-1]] == [10, 21, 30, 40, 50, 60, 71, 80, 90, 100]
+    assert stage[-1]["turn_count"] == 3
+    assert stage[-1]["speaker_count"] == 2
+
+
+_NO_TURNS = "no speaker turns detected; attributing all speech to SPEAKER_00"
+
+
+@pytest.mark.parametrize("format_name", ["text", "json"])
+@pytest.mark.parametrize(("turns", "requested", "speech", "message", "fields"), [
+    ((), None, True, _NO_TURNS, {"warning": "no_speaker_turns", "found_speakers": 0}),
+    ((), 2, True, _NO_TURNS + "; requested 2 speakers but diarization found 0",
+     {"warning": "no_speaker_turns", "requested_speakers": 2, "found_speakers": 0}),
+    (_TURNS, 3, True, "requested 3 speakers but diarization found 2",
+     {"warning": "speaker_count_mismatch", "requested_speakers": 3, "found_speakers": 2}),
+    (_TURNS, 2, True, "", {}),
+    (_TURNS, None, True, "", {}),
+    ((), 2, False, "no speech detected", {}),
+])
+def test_diarization_single_warning_after_success(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], format_name: str,
+    turns: tuple[SpeakerTurn, ...], requested: int | None, speech: bool,
+    message: str, fields: dict[str, str | int],
+) -> None:
+    from sttx.cli import run
+
+    media = tmp_path / "clip.wav"
+    media.touch()
+    args = [str(media), "--diarize", "--log-format", format_name]
+    if requested is not None:
+        args.extend(["--num-speakers", str(requested)])
+    deps = _diarization_dependencies(
+        tmp_path, [], turns=turns, transcript=_SPEECH if speech else _transcript(""),
+    )
+    assert run(args, _dependencies=deps, _cwd=tmp_path) == 0
+    stderr = capsys.readouterr().err
+    if not message:
+        assert stderr == ""
+    elif format_name == "text":
+        assert stderr == f"warning: {message}\n"
+    else:
+        line, = stderr.splitlines()
+        record: dict[str, str | int | float] = json.loads(line)
+        assert isinstance(record.pop("elapsed_seconds"), float)
+        assert record == {"event": "warning", **fields, **({"message": message} if fields else {})}
 
 
 def test_parser_contract() -> None:
@@ -255,8 +507,10 @@ def test_stdout_contains_only_final_paths(
         vad: FakeVad,
         progress: Callable[[int, int], None] | None = None,
         activity: ActivityCallback | None = None,
+        speaker_turns: Sequence[SpeakerTurn] | None = None,
     ) -> Transcript:
         del recognizer, vad, progress, activity
+        assert speaker_turns is None
         assert audio is prepared
         prepared.cleanup_seen_after_transcription = prepared.cleaned
         events.append("transcribe")
@@ -287,6 +541,8 @@ def test_stdout_contains_only_final_paths(
         make_recognizer=make_recognizer,
         make_vad=make_vad,
         transcribe=transcribe,
+        resolve_diarization=_unexpected_dependency,
+        diarize=_unexpected_dependency,
     )
 
     # When: the dependency-injectable runner completes.
@@ -428,8 +684,9 @@ def test_verbose_prints_transcription_progress_to_stderr(
         vad: FakeVad,
         progress: Callable[[int, int], None] | None = None,
         activity: ActivityCallback | None = None,
+        speaker_turns: Sequence[SpeakerTurn] | None = None,
     ) -> Transcript:
-        del recognizer, vad
+        del recognizer, vad, speaker_turns
         assert progress is not None
         assert activity is None
         progress(8_000, 16_000)
@@ -474,8 +731,9 @@ def test_verbose_redraws_transcription_progress_in_terminal(
         vad: FakeVad,
         progress: Callable[[int, int], None] | None = None,
         activity: ActivityCallback | None = None,
+        speaker_turns: Sequence[SpeakerTurn] | None = None,
     ) -> Transcript:
-        del recognizer, vad, activity
+        del recognizer, vad, activity, speaker_turns
         assert progress is not None
         progress(8_000, 16_000)
         progress(16_000, 16_000)
@@ -570,8 +828,9 @@ def test_verbose_elapsed_time_ticks_ten_times_per_second_in_terminal(
         vad: FakeVad,
         progress: Callable[[int, int], None] | None = None,
         activity: ActivityCallback | None = None,
+        speaker_turns: Sequence[SpeakerTurn] | None = None,
     ) -> Transcript:
-        del recognizer, vad, activity
+        del recognizer, vad, activity, speaker_turns
         assert progress is not None
         progress(8_000, 16_000)
         threads[0].target()
@@ -656,8 +915,9 @@ def test_verbose_ticker_keeps_tenth_second_cadence_while_relay_writes_native_std
         vad: FakeVad,
         progress: Callable[[int, int], None] | None = None,
         activity: ActivityCallback | None = None,
+        speaker_turns: Sequence[SpeakerTurn] | None = None,
     ) -> Transcript:
-        del recognizer, vad, activity
+        del recognizer, vad, activity, speaker_turns
         assert progress is not None
         progress(8_000, 16_000)
         os.write(2, b"native warning\n")
@@ -702,8 +962,9 @@ def test_verbose_finishes_terminal_progress_before_cancellation(
         vad: FakeVad,
         progress: Callable[[int, int], None] | None = None,
         activity: ActivityCallback | None = None,
+        speaker_turns: Sequence[SpeakerTurn] | None = None,
     ) -> None:
-        del recognizer, vad, activity
+        del recognizer, vad, activity, speaker_turns
         assert progress is not None
         progress(8_000, 16_000)
         raise ShutdownRequested(signal.SIGINT)
@@ -742,8 +1003,9 @@ def test_verbose_places_native_stderr_on_fresh_line_without_stopping_progress(
         vad: FakeVad,
         progress: Callable[[int, int], None] | None = None,
         activity: ActivityCallback | None = None,
+        speaker_turns: Sequence[SpeakerTurn] | None = None,
     ) -> Transcript:
-        del recognizer, vad, activity
+        del recognizer, vad, activity, speaker_turns
         assert progress is not None
         progress(8_000, 16_000)
         os.write(
@@ -791,8 +1053,9 @@ def test_json_log_format_emits_structured_progress_and_preserves_stdout(
         vad: FakeVad,
         progress: Callable[[int, int], None] | None = None,
         activity: ActivityCallback | None = None,
+        speaker_turns: Sequence[SpeakerTurn] | None = None,
     ) -> Transcript:
-        del recognizer, vad, activity
+        del recognizer, vad, activity, speaker_turns
         assert progress is not None
         progress(8_000, 16_000)
         progress(16_000, 16_000)
@@ -868,8 +1131,9 @@ def test_debug_prints_internal_diagnostics_to_stderr(
         vad: FakeVad,
         progress: Callable[[int, int], None] | None = None,
         activity: ActivityCallback | None = None,
+        speaker_turns: Sequence[SpeakerTurn] | None = None,
     ) -> Transcript:
-        del recognizer, vad, progress
+        del recognizer, vad, progress, speaker_turns
         assert activity is not None
         activity(ScanStarted(total_samples=16_000))
         activity(ScanAdvanced(processed_samples=8_000, total_samples=16_000))
@@ -1069,8 +1333,9 @@ def test_silence_warns_and_exits_zero(
         vad: FakeVad,
         progress: Callable[[int, int], None] | None = None,
         activity: ActivityCallback | None = None,
+        speaker_turns: Sequence[SpeakerTurn] | None = None,
     ) -> Transcript:
-        del recognizer, vad, progress, activity
+        del recognizer, vad, progress, activity, speaker_turns
         return _transcript(text="")
 
     # When: the runner transcribes silence.
@@ -1159,8 +1424,9 @@ def test_argparse_and_transcription_errors_exit_two(
         vad: FakeVad,
         progress: Callable[[int, int], None] | None = None,
         activity: ActivityCallback | None = None,
+        speaker_turns: Sequence[SpeakerTurn] | None = None,
     ) -> Transcript:
-        del recognizer, vad, progress, activity
+        del recognizer, vad, progress, activity, speaker_turns
         raise TranscriptionError("decode failed")
 
     def raise_recognizer(model_bundle: ModelBundle) -> FakeRecognizer:

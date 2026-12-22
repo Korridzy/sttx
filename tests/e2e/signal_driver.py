@@ -7,19 +7,20 @@ import select
 import signal
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Final, Never
 
 import sttx.output as output_module
-from sttx.asr import ProgressCallback
+from sttx.asr import ProgressCallback, SpeakerTurn
 from sttx.audio import PreparedAudio, normalize_media
 from sttx.asr_events import ActivityCallback
 from sttx.cli import RunnerDependencies, run
 from sttx.model import (
     PARAKEET_FILENAMES,
     PARAKEET_REVISION,
+    DiarizationAssets,
     ModelBundle,
     ModelEnvironmentError,
     _bundle_from_directory,
@@ -196,6 +197,13 @@ def _state(root: Path, phase: str, exit_code: int, restored: bool) -> dict[str, 
     }
 
 
+def _unexpected_diarization(
+    *_args: str | Path | None | PreparedAudio | DiarizationAssets,
+    **_kwargs: int | None | ProgressCallback,
+) -> Never:
+    raise AssertionError("unexpected diarization")
+
+
 def _execute(phase: str, root: Path) -> int:
     ready = root / "ready"
     media = root / "input.media"
@@ -232,8 +240,9 @@ def _execute(phase: str, root: Path) -> int:
         vad: ModelBundle,
         progress: ProgressCallback | None = None,
         activity: ActivityCallback | None = None,
+        speaker_turns: Sequence[SpeakerTurn] | None = None,
     ) -> Transcript:
-        del audio, recognizer, vad, progress, activity
+        del audio, recognizer, vad, progress, activity, speaker_turns
         if phase in {"cleanup", "decode"}:
             _block(ready)
         return Transcript(
@@ -263,6 +272,8 @@ def _execute(phase: str, root: Path) -> int:
             make_recognizer=lambda bundle: bundle,
             make_vad=lambda bundle: bundle,
             transcribe=transcribe,
+            resolve_diarization=_unexpected_diarization,
+            diarize=_unexpected_diarization,
         ),
         _write_outputs=write_outputs,
         _cwd=root,

@@ -5,16 +5,16 @@ import wave
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Final, Never
 
 import pytest
 
 import sttx.cli as cli
-from sttx.asr import ProgressCallback
+from sttx.asr import ProgressCallback, SpeakerTurn
 from sttx.audio import PreparedAudio, normalize_media
 from sttx.asr_events import ActivityCallback
 from sttx.cli import RunnerDependencies
-from sttx.model import ModelBundle
+from sttx.model import DiarizationAssets, ModelBundle
 from sttx.output import OutputPaths, Segment, Transcript
 
 SAMPLE_RATE: Final = 16_000
@@ -83,6 +83,13 @@ class ErrorResult:
     stderr: str
 
 
+def _unexpected_diarization(
+    *_args: str | Path | None | PreparedAudio | DiarizationAssets,
+    **_kwargs: int | None | ProgressCallback,
+) -> Never:
+    raise AssertionError("unexpected diarization")
+
+
 def _transcribe_success(
     _audio: PreparedAudio,
     *,
@@ -90,8 +97,9 @@ def _transcribe_success(
     vad: FakeVad,
     progress: ProgressCallback | None = None,
     activity: ActivityCallback | None = None,
+    speaker_turns: Sequence[SpeakerTurn] | None = None,
 ) -> Transcript:
-    del recognizer, vad, progress, activity
+    del recognizer, vad, progress, activity, speaker_turns
     return Transcript(
         language="en",
         duration=1.0,
@@ -169,8 +177,9 @@ def run_success(context: RunContext) -> RunResult:
         vad: FakeVad,
         progress: ProgressCallback | None = None,
         activity: ActivityCallback | None = None,
+        speaker_turns: Sequence[SpeakerTurn] | None = None,
     ) -> Transcript:
-        del progress, activity
+        del progress, activity, speaker_turns
         assert recognizer.bundle == context.bundle
         assert vad.bundle == context.bundle
         seen_prepared.append(prepared)
@@ -202,6 +211,8 @@ def run_success(context: RunContext) -> RunResult:
             make_recognizer=make_recognizer,
             make_vad=make_vad,
             transcribe=transcribe,
+            resolve_diarization=_unexpected_diarization,
+            diarize=_unexpected_diarization,
         ),
         _cwd=context.cwd,
     )
@@ -228,6 +239,8 @@ def run_error(
             make_recognizer=FakeRecognizer,
             make_vad=FakeVad,
             transcribe=_transcribe_success,
+            resolve_diarization=_unexpected_diarization,
+            diarize=_unexpected_diarization,
         ),
     )
     captured = capsys.readouterr()
@@ -252,8 +265,9 @@ def run_decode_failure(context: DecodeContext) -> int:
         vad: FakeVad,
         progress: ProgressCallback | None = None,
         activity: ActivityCallback | None = None,
+        speaker_turns: Sequence[SpeakerTurn] | None = None,
     ) -> Transcript:
-        del prepared, recognizer, vad, progress, activity
+        del prepared, recognizer, vad, progress, activity, speaker_turns
         raise RuntimeError("injected decoder failure")
 
     return cli.run(
@@ -264,6 +278,8 @@ def run_decode_failure(context: DecodeContext) -> int:
             make_recognizer=make_recognizer,
             make_vad=make_vad,
             transcribe=fail_transcribe,
+            resolve_diarization=_unexpected_diarization,
+            diarize=_unexpected_diarization,
         ),
         _cwd=context.tmp_path,
     )

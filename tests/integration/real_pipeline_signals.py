@@ -262,9 +262,11 @@ def _probe_silero(tmp_path: Path, bundle_dir: Path, signum: signal.Signals) -> S
             "        assert revision == PARAKEET_REVISION\n"
             "        return str(snapshot)\n"
             "    return resolve_bundle(_snapshot_download=cached_snapshot, _silero_cache_path=root/'cache'/'silero_vad.onnx', _silero_downloader=silero)\n"
-            "def transcribe(audio, *, recognizer, vad, progress=None, activity=None):\n"
+            "def unexpected(*args, **kwargs): raise AssertionError('unexpected diarization')\n"
+            "def transcribe(audio, *, recognizer, vad, progress=None, activity=None, speaker_turns=None):\n"
             "    return Transcript(language='en', duration=1.0, segments=(Segment(id=0, start=0.0, end=1.0, text='ok'),))\n"
-            "dependencies=RunnerDependencies(normalize_media=lambda path: PreparedAudio(path=media, sample_count=16000), resolve_bundle=resolver, make_recognizer=lambda bundle: bundle, make_vad=lambda bundle: bundle, transcribe=transcribe)\n"
+            "dependencies=RunnerDependencies(normalize_media=lambda path: PreparedAudio(path=media, sample_count=16000), resolve_bundle=resolver, make_recognizer=lambda bundle: bundle, make_vad=lambda bundle: bundle, transcribe=transcribe, "
+            "resolve_diarization=unexpected, diarize=unexpected)\n"
             "raise SystemExit(run([str(media), '-d', str(root/'out')], _dependencies=dependencies, _cwd=root))\n"
         )
         process = subprocess.Popen(

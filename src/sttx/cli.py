@@ -20,13 +20,14 @@ from typing import Generic, NoReturn, Protocol, Self, TypeVar, assert_never
 import sherpa_onnx
 
 from sttx import __version__
-from sttx import backend_contract
+from sttx import backend_contract, diarization
 from sttx.asr import (
     FloatSamples,
     ProgressCallback,
     RecognitionResult,
     RecognitionStream,
     Recognizer,
+    SpeakerTurn,
     TranscriptionError,
     VadSegment,
     VoiceActivityDetector,
@@ -46,10 +47,14 @@ from sttx.asr_events import (
     VadSegmentReady,
     WordCountUpdated,
 )
+from sttx.backend_contract import SpeakerModel
+from sttx.diarization import DiarizationError, DiarizationProgress
 from sttx.model import (
+    DiarizationAssets,
     ModelBundle,
     ModelEnvironmentError,
     resolve_bundle_cancellable,
+    resolve_diarization_assets_cancellable,
 )
 from sttx.output import (
     OutputPathError,
@@ -130,7 +135,20 @@ class _Transcriber(
         vad: VadT_contra,
         progress: ProgressCallback | None = None,
         activity: ActivityCallback | None = None,
+        speaker_turns: Sequence[SpeakerTurn] | None = None,
     ) -> Transcript: ...
+
+
+class _Diarizer(Protocol[PreparedAudioT_contra]):
+    def __call__(
+        self,
+        audio: PreparedAudioT_contra,
+        assets: DiarizationAssets,
+        /,
+        *,
+        num_speakers: int | None,
+        progress: DiarizationProgress | None = None,
+    ) -> tuple[SpeakerTurn, ...]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,6 +158,8 @@ class RunnerDependencies(Generic[PreparedAudioT, RecognizerT, VadT]):
     make_recognizer: Callable[[ModelBundle], RecognizerT]
     make_vad: Callable[[ModelBundle], VadT]
     transcribe: _Transcriber[PreparedAudioT, RecognizerT, VadT]
+    resolve_diarization: Callable[[SpeakerModel, Path | None], DiarizationAssets]
+    diarize: _Diarizer[PreparedAudioT]
 
 
 @dataclass(frozen=True, slots=True)
@@ -299,6 +319,7 @@ class _VerboseProgress:
         "json_logging",
         "started",
         "last_percent",
+        "diarization_tenth",
         "last_progress_at",
         "transcription_started",
         "decode_started",
@@ -315,6 +336,7 @@ class _VerboseProgress:
     json_logging: bool
     started: float
     last_percent: int
+    diarization_tenth: int
     last_progress_at: float | None
     transcription_started: float
     decode_started: float
@@ -337,6 +359,7 @@ class _VerboseProgress:
         self.debug = debug
         self.json_logging = json_logging
         self.started = started
+        self.diarization_tenth = 0
         self.last_percent = 0
         self.last_progress_at = None
         self.transcription_started = started
@@ -379,10 +402,10 @@ class _VerboseProgress:
             return
         print(f"error: {error}", file=sys.stderr)
 
-    def report_warning(self, message: str) -> None:
+    def report_warning(self, message: str, /, **fields: JsonLogField) -> None:
         self._finish_live_progress()
         if self.json_logging:
-            self._emit(message, event="warning")
+            self._emit(message, event="warning", **fields)
             return
         print(f"warning: {message}", file=sys.stderr)
 
@@ -479,6 +502,20 @@ class _VerboseProgress:
         else:
             self.native_stderr_relay.render_live_progress(rendered)
         self.live_progress_width = len(message)
+
+    def report_diarization(self, processed: int, total: int) -> None:
+        tenth = processed * 10 // total
+        if tenth <= self.diarization_tenth:
+            return
+        self.diarization_tenth = tenth
+        percent = processed * 100 // total
+        self.report(
+            f"diarize progress {percent}%",
+            event="diarize_progress",
+            processed_chunks=processed,
+            total_chunks=total,
+            percent=percent,
+        )
 
     def report_transcription(self, processed_samples: int, total_samples: int) -> None:
         self._report_scan_progress(
@@ -666,6 +703,14 @@ class _VerboseProgress:
         )
 
 
+class _Options(argparse.Namespace):
+    model_dir: Path | None = None
+    diarize: bool = False
+    speaker_model: SpeakerModel | None = None
+    num_speakers: int | None = None
+    diarization_model_dir: Path | None = None
+
+
 class _Parser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         raise CliRuntimeError(f"{self.prog}: error: {message}")
@@ -729,6 +774,28 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         metavar="DIR",
         help="use an offline local model bundle; it must contain all required assets",
+    )
+    _ = parser.add_argument(
+        "--diarize",
+        action="store_true",
+        help="label speakers in JSON/TXT outputs using local CPU diarization",
+    )
+    _ = parser.add_argument(
+        "--speaker-model",
+        choices=backend_contract.SPEAKER_MODELS,
+        help="speaker embedding model for --diarize (default: titanet-small)",
+    )
+    _ = parser.add_argument(
+        "--num-speakers",
+        type=int,
+        metavar="N",
+        help="known number of speakers for --diarize (default: detect automatically)",
+    )
+    _ = parser.add_argument(
+        "--diarization-model-dir",
+        type=Path,
+        metavar="DIR",
+        help="use local diarization model files with --diarize; it must contain the segmentation model and the selected speaker model",
     )
     parser.add_argument(
         "-ts",
@@ -821,9 +888,23 @@ def _run(
 ) -> int:
     parser = build_parser()
     try:
-        namespace = parser.parse_args(argv)
+        namespace = parser.parse_args(argv, namespace=_Options())
         if namespace.verbose > 1:
             raise CliRuntimeError("--verbose may be specified once")
+        num_speakers = namespace.num_speakers
+        diarization_model_dir = namespace.diarization_model_dir
+        if not namespace.diarize:
+            for flag, value in (
+                ("--speaker-model", namespace.speaker_model),
+                ("--num-speakers", num_speakers),
+                ("--diarization-model-dir", diarization_model_dir),
+            ):
+                if value is not None:
+                    raise CliRuntimeError(f"{flag} requires --diarize")
+        if num_speakers is not None and num_speakers < 1:
+            raise CliRuntimeError("--num-speakers must be at least 1")
+        if namespace.diarize and namespace.model_dir is not None and diarization_model_dir is None:
+            raise CliRuntimeError("--model-dir with --diarize requires --diarization-model-dir")
     except CliRuntimeError as error:
         parser.print_usage(sys.stderr)
         _print_error(error)
@@ -836,6 +917,7 @@ def _run(
     output = namespace.output
     outdir = namespace.outdir
     model_dir = namespace.model_dir
+    speaker_model = namespace.speaker_model or backend_contract.DEFAULT_SPEAKER_MODEL
     debug = namespace.debug
     verbosity = max(namespace.verbose, int(debug))
     json_logging = namespace.log_format == "json"
@@ -848,11 +930,17 @@ def _run(
     )
     stage = "validate"
     progress.report_debug(
-        f"configuration media={media} outdir={outdir} model_dir={model_dir} verbosity={namespace.verbose}",
+        f"configuration media={media} outdir={outdir} model_dir={model_dir} verbosity={namespace.verbose} "
+        f"diarize={namespace.diarize} speaker_model={speaker_model} num_speakers={num_speakers} "
+        f"diarization_model_dir={diarization_model_dir}",
         event="configuration",
         media_path=str(media),
         outdir_path=str(outdir) if outdir is not None else None,
         model_dir_path=str(model_dir) if model_dir is not None else None,
+        diarize=namespace.diarize,
+        speaker_model=speaker_model,
+        num_speakers=num_speakers,
+        diarization_model_dir_path=str(diarization_model_dir) if diarization_model_dir is not None else None,
         verbosity=namespace.verbose,
         log_format=namespace.log_format,
     )
@@ -883,6 +971,8 @@ def _run(
         txt_path=str(paths.txt_path),
     )
     transcript: Transcript | None = None
+    turns: tuple[SpeakerTurn, ...] | None = None
+    speaker_count = 0
     try:
         stage = "normalize"
         stage_started = time.perf_counter()
@@ -910,6 +1000,16 @@ def _run(
             stage_started = time.perf_counter()
             progress.report("models resolve start", event="stage_started", stage=stage)
             bundle = _dependencies.resolve_bundle(model_dir)
+            assets = None
+            if namespace.diarize:
+                assets = _dependencies.resolve_diarization(speaker_model, diarization_model_dir)
+                progress.report_debug(
+                    f"diarization model source={assets.source}",
+                    event="diarization_model_source",
+                    source=assets.source,
+                )
+                _report_asset_debug(progress, "segmentation", assets.segmentation)
+                _report_asset_debug(progress, "speaker_embedding", assets.embedding)
             progress.report("models resolve complete", event="stage_completed", stage=stage)
             _report_bundle_debug(
                 progress,
@@ -929,6 +1029,31 @@ def _run(
             vad = _dependencies.make_vad(bundle)
             progress.report("VAD initialize complete", event="stage_completed", stage=stage)
             progress.report_stage_duration(stage, stage_started)
+            if assets is not None:
+                stage = "diarize"
+                stage_started = time.perf_counter()
+                progress.report(
+                    f"diarize start speaker_model={speaker_model}",
+                    event="stage_started",
+                    stage=stage,
+                    speaker_model=speaker_model,
+                    num_speakers=num_speakers,
+                )
+                turns = _dependencies.diarize(
+                    prepared,
+                    assets,
+                    num_speakers=num_speakers,
+                    progress=progress.report_diarization if verbosity > 0 else None,
+                )
+                speaker_count = len({turn.speaker for turn in turns})
+                progress.report(
+                    f"diarize complete turns={len(turns)} speakers={speaker_count}",
+                    event="diarization_completed",
+                    stage=stage,
+                    turn_count=len(turns),
+                    speaker_count=speaker_count,
+                )
+                progress.report_stage_duration(stage, stage_started)
             stage = "transcribe"
             stage_started = time.perf_counter()
             progress.report("transcribe start", event="stage_started", stage=stage)
@@ -945,6 +1070,7 @@ def _run(
                         vad=vad,
                         progress=transcription_progress,
                         activity=transcription_activity,
+                        speaker_turns=turns,
                     )
                 )
             finally:
@@ -969,7 +1095,7 @@ def _run(
         _report_failure(progress, stage, error)
         progress.report_error(stage, error)
         return ENVIRONMENT_ERROR
-    except (argparse.ArgumentTypeError, CliRuntimeError, TranscriptionError) as error:
+    except (argparse.ArgumentTypeError, CliRuntimeError, DiarizationError, TranscriptionError) as error:
         _report_failure(progress, stage, error)
         progress.report_error(stage, error)
         return USAGE_OR_RUNTIME_ERROR
@@ -1013,6 +1139,23 @@ def _run(
 
     if not transcript.segments:
         progress.report_warning("no speech detected")
+    elif turns is not None:
+        mismatch = num_speakers is not None and num_speakers != speaker_count
+        if not turns or mismatch:
+            fields: dict[str, JsonLogField] = {"found_speakers": speaker_count}
+            messages: list[str] = []
+            if not turns:
+                messages.append("no speaker turns detected; attributing all speech to SPEAKER_00")
+            if mismatch:
+                fields["requested_speakers"] = num_speakers
+                messages.append(f"requested {num_speakers} speakers but diarization found {speaker_count}")
+            text = "; ".join(messages)
+            progress.report_warning(
+                text,
+                warning="speaker_count_mismatch" if turns else "no_speaker_turns",
+                message=text,
+                **fields,
+            )
     if verbosity > 0:
         _print_progress(progress, transcript)
     print(paths.json_path)
@@ -1092,6 +1235,8 @@ _PRODUCTION_DEPENDENCIES: RunnerDependencies[
     make_recognizer=_make_recognizer_from_bundle,
     make_vad=_make_vad_from_bundle,
     transcribe=transcribe,
+    resolve_diarization=resolve_diarization_assets_cancellable,
+    diarize=diarization.diarize,
 )
 
 
@@ -1143,17 +1288,23 @@ def _report_bundle_debug(
         ("tokens", bundle.tokens),
         ("silero", bundle.silero),
     ):
-        try:
-            size = path.stat().st_size
-        except OSError:
-            size = "unavailable"
-        progress.report_debug(
-            f"model asset={name} path={path} size={size}",
-            event="model_asset",
-            asset_name=name,
-            asset_path=str(path),
-            size_bytes=size if isinstance(size, int) else None,
-        )
+        _report_asset_debug(progress, name, path)
+
+
+def _report_asset_debug(progress: _VerboseProgress, name: str, path: Path) -> None:
+    if not progress.debug:
+        return
+    try:
+        size = path.stat().st_size
+    except OSError:
+        size = "unavailable"
+    progress.report_debug(
+        f"model asset={name} path={path} size={size}",
+        event="model_asset",
+        asset_name=name,
+        asset_path=str(path),
+        size_bytes=size if isinstance(size, int) else None,
+    )
 
 
 def _report_failure(
