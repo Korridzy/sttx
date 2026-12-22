@@ -61,6 +61,7 @@ REQUIRED_FILES = frozenset(
         "src/sttx/asr.py",
         "src/sttx/audio.py",
         "src/sttx/cli.py",
+        "src/sttx/diarization.py",
         "src/sttx/model.py",
         "src/sttx/output.py",
         "tests/conftest.py",

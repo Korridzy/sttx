@@ -25,6 +25,7 @@ EXPECTED_SOURCES = {
     "sttx/audio.py",
     "sttx/backend_contract.py",
     "sttx/cli.py",
+    "sttx/diarization.py",
     "sttx/model.py",
     "sttx/output.py",
 }
