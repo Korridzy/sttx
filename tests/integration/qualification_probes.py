@@ -37,7 +37,7 @@ def make_backends(bundle: ModelBundle) -> Backends:
 
 
 def collect_raw(audio: PreparedAudio, recognizer: asr.Recognizer[StreamT, ResultT]) -> list[lattice.RunObservation]:
-    samples = asr._read_samples(audio)
+    samples = asr.read_samples(audio)
     streams: list[StreamT] = []
     runs: list[lattice.RunObservation] = []
     for prefix in lattice.VARIANTS:

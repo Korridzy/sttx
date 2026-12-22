@@ -3,6 +3,7 @@ from __future__ import annotations
 import wave
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from itertools import permutations
 from pathlib import Path
 from typing import TypeAlias
 
@@ -10,9 +11,16 @@ import numpy as np
 import pytest
 from numpy.typing import NDArray
 
-from sttx.asr import TranscriptionError, transcribe
+from sttx.asr import (
+    SpeakerTurn,
+    TranscriptionError,
+    WordEvent,
+    _sentence_segments,
+    assign_speakers,
+    transcribe,
+)
 from sttx.audio import PreparedAudio
-from sttx.output import TranscriptJson
+from sttx.output import Segment, Transcript, TranscriptJson
 
 SAMPLE_RATE = 16_000
 MAX_CHUNK_SAMPLES = 480_000
@@ -534,3 +542,232 @@ def test_longest_overhang_at_the_end_of_the_wav(tmp_path: Path) -> None:
     assert payload["segments"] == [
         {"id": 0, "start": 1.68, "end": 1.7, "text": "z"}
     ]
+
+
+SpeakerCase: TypeAlias = tuple[
+    tuple[SpeakerTurn, ...],
+    tuple[WordEvent, ...],
+    tuple[tuple[int, str], ...],
+]
+
+
+def _turn(speaker: int, start: float, end: float) -> SpeakerTurn:
+    return SpeakerTurn(start=start, end=end, speaker=speaker)
+
+
+def _word(text: str, start: float, end: float) -> WordEvent:
+    return WordEvent(text, start, end)
+
+
+SPEAKER_CASES: dict[str, SpeakerCase] = {
+    "T2": (
+        (_turn(9, 0, 0.5), _turn(2, 0.5, 1), _turn(9, 1, 2)),
+        (
+            _word("I", 0, 0.25),
+            _word("uh", 0.625, 0.75),
+            _word("see.", 1.125, 1.5),
+            _word("Now?", 1.5, 1.875),
+        ),
+        ((0, "I"), (1, "uh"), (0, "see."), (0, "Now?")),
+    ),
+    # Equal coverage on "tie"; only raw 2's turn holds the midpoint 1.0.
+    "T3": (
+        (_turn(9, 0, 1), _turn(2, 1, 2), _turn(9, 2, 3)),
+        (_word("tie", 0.75, 1.25), _word("more", 1.875, 2.5)),
+        ((0, "tie"), (1, "more")),
+    ),
+    # Equal coverage and midpoint on "both", equal earliest starts: smaller raw id.
+    "T4": (
+        (_turn(9, 0, 2), _turn(2, 0, 3)),
+        (_word("both", 1.25, 1.5), _word("right", 1.75, 2.25)),
+        ((0, "both right"),),
+    ),
+    # Union coverage: raw 2 wins x with .875 over .75, raw 9 wins y with .75
+    # over .5. Summing raw intervals would give raw 9 1.125 on x instead.
+    "T5": (
+        (
+            _turn(9, 0, 0.5),
+            _turn(9, 0.125, 0.5),
+            _turn(9, 0.75, 1.375),
+            _turn(9, 1.625, 2),
+            _turn(2, 0.125, 1),
+            _turn(2, 1.25, 1.75),
+        ),
+        (_word("x", 0, 1), _word("y", 1, 2)),
+        ((0, "x"), (1, "y")),
+    ),
+    # Uncovered words take the nearest turn; "gap" ties and the earlier turn wins.
+    "T6": (
+        (_turn(9, 1, 2), _turn(2, 3, 4)),
+        (
+            _word("pre", 0, 1),
+            _word("first", 1.25, 1.5),
+            _word("gap", 2, 3),
+            _word("second", 3.25, 3.5),
+            _word("post", 4, 4.25),
+        ),
+        ((0, "pre first gap"), (1, "second post")),
+    ),
+    "T7": (
+        (_turn(9, 0, 1), _turn(2, 1, 2)),
+        (
+            _word("a", 0.5, 1),
+            _word("go", 1, 1),
+            _word("go", 1, 1),
+            _word("now", 1, 2),
+            _word("end", 2, 2),
+        ),
+        ((0, "a"), (1, "go go now end")),
+    ),
+    "T8": (
+        (),
+        (_word("a", 0, 0.25), _word("b?", 0.25, 0.5), _word("c", 0.5, 0.75)),
+        ((0, "a b?"), (0, "c")),
+    ),
+    "T9": (
+        (_turn(9, 0, 2),),
+        (
+            _word("One..", 0, 0.6),
+            _word("Two", 1, 1.3),
+            _word("trailing", 1.4, 1.5),
+        ),
+        ((0, "One.."), (0, "Two trailing")),
+    ),
+}
+
+T1_TURNS = (_turn(9, 35, 36), _turn(2, 33, 34), _turn(9, 1, 32))
+T1_WORDS = (
+    _word("We", 30.5, 30.75),
+    _word("can", 31.125, 31.375),
+    _word("yes", 33.25, 33.375),
+    _word("go.", 35.25, 35.5),
+)
+
+
+def _labelled(segments: Sequence[Segment]) -> tuple[tuple[int | None, str], ...]:
+    return tuple((segment.speaker, segment.text) for segment in segments)
+
+
+def _assert_partition(
+    words: Sequence[WordEvent],
+    labels: Sequence[int | None],
+    segments: Sequence[Segment],
+) -> None:
+    assert len(labels) == len(words)
+    assert [segment.id for segment in segments] == list(range(len(segments)))
+    first_seen = list(dict.fromkeys(label for label in labels if label is not None))
+    assert first_seen == list(range(len(first_seen)))
+    position = 0
+    for segment in segments:
+        count = len(segment.text.split(" "))
+        members = words[position : position + count]
+        assert segment.text == " ".join(word.text for word in members)
+        assert (segment.start, segment.end) == (members[0].start, members[-1].end)
+        assert set(labels[position : position + count]) == {segment.speaker}
+        position += count
+    assert position == len(words)
+
+
+def _diarized_segments(
+    turns: Sequence[SpeakerTurn],
+    words: Sequence[WordEvent],
+) -> tuple[Segment, ...]:
+    labels = assign_speakers(words, turns)
+    segments = _sentence_segments(list(words), labels)
+    _assert_partition(words, labels, segments)
+    return segments
+
+
+def _t1_transcribe(
+    prepared: PreparedAudio,
+    speaker_turns: Sequence[SpeakerTurn] | None,
+) -> tuple[FakeRecognizer, Transcript]:
+    recognizer = FakeRecognizer(
+        results=[
+            FakeResult("We", (" We",), (29.5,), durations=(0.25,)),
+            FakeResult("can", (" can",), (0.125,), durations=(0.25,)),
+            FakeResult("yes", (" yes",), (0.25,), durations=(0.125,)),
+            FakeResult("go.", (" go", "."), (0.25, 0.375), durations=(0.125, 0.125)),
+        ]
+    )
+    vad = FakeVad(
+        pending=[
+            _segment(16_000, 496_000),
+            _segment(528_000, 16_000),
+            _segment(560_000, 16_000),
+        ]
+    )
+    transcript = transcribe(
+        prepared,
+        recognizer=recognizer,
+        vad=vad,
+        speaker_turns=speaker_turns,
+    )
+    return recognizer, transcript
+
+
+def test_speakers_follow_words_across_vad_segments_and_decode_chunks(
+    tmp_path: Path,
+) -> None:
+    # T1 through transcribe; every order of its turns (T11) gives the same result.
+    prepared = _prepared_wav(tmp_path, 592_000)
+
+    for order in permutations(T1_TURNS):
+        recognizer, transcript = _t1_transcribe(prepared, order)
+
+        assert recognizer.chunk_lengths == [480_000, 16_000, 16_000, 16_000]
+        assert _labelled(transcript.segments) == ((0, "We can"), (1, "yes"), (0, "go."))
+        _assert_partition(T1_WORDS, assign_speakers(T1_WORDS, order), transcript.segments)
+
+
+@pytest.mark.parametrize("case", sorted(SPEAKER_CASES))
+def test_speaker_cases_label_words_and_split_segments(case: str) -> None:
+    turns, words, expected = SPEAKER_CASES[case]
+
+    assert _labelled(_diarized_segments(turns, words)) == expected
+
+
+@pytest.mark.parametrize("case", ["T2", "T3", "T4", "T5", "T6", "T7"])
+def test_turn_order_never_changes_the_attribution(case: str) -> None:
+    turns, words, expected = SPEAKER_CASES[case]
+
+    for order in permutations(turns):
+        assert _labelled(_diarized_segments(order, words)) == expected
+
+
+def test_no_words_get_no_labels_and_silence_with_turns_stays_empty(
+    tmp_path: Path,
+) -> None:
+    # T10
+    turns = (_turn(9, 0, 1), _turn(2, 1, 2))
+
+    transcript = transcribe(
+        _prepared_wav(tmp_path, 32_000),
+        recognizer=FakeRecognizer(results=[]),
+        vad=FakeVad(pending=[]),
+        speaker_turns=turns,
+    )
+
+    assert assign_speakers((), turns) == ()
+    assert transcript.segments == ()
+
+
+def test_without_speaker_turns_segments_stay_unlabelled(tmp_path: Path) -> None:
+    # T12
+    _, transcript = _t1_transcribe(_prepared_wav(tmp_path, 592_000), None)
+    words = SPEAKER_CASES["T2"][1]
+
+    assert transcript.segments == (Segment(0, 30.5, 35.5, "We can yes go."),)
+    assert all(segment.speaker is None for segment in transcript.segments)
+    assert "speaker" not in transcript.to_dict()["segments"][0]
+    assert _sentence_segments(list(words)) == (
+        Segment(0, 0.0, 1.5, "I uh see."),
+        Segment(1, 1.5, 1.875, "Now?"),
+    )
+
+
+def test_labels_one_short_of_the_words_raise_value_error() -> None:
+    words = SPEAKER_CASES["T2"][1]
+
+    with pytest.raises(ValueError):
+        _ = _sentence_segments(list(words), (0, 1, 0))

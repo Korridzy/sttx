@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import wave
+from bisect import bisect_right
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Final, Protocol, TypeAlias, TypeVar
@@ -44,6 +45,7 @@ TIMING_TOLERANCE: Final = 1e-3
 
 FloatSamples: TypeAlias = NDArray[np.float32]
 ProgressCallback: TypeAlias = Callable[[int, int], None]
+_Interval: TypeAlias = tuple[float, float]
 
 
 class RecognitionStream(Protocol):
@@ -120,6 +122,13 @@ class WordEvent:
     end: float
 
 
+@dataclass(frozen=True, slots=True)
+class SpeakerTurn:
+    start: float
+    end: float
+    speaker: int
+
+
 @dataclass(slots=True)  # noqa: MUTABLE_OK
 class _PipelineState:
     words: list[WordEvent]
@@ -139,8 +148,9 @@ def transcribe(
     vad: VoiceActivityDetector,
     progress: ProgressCallback | None = None,
     activity: ActivityCallback | None = None,
+    speaker_turns: Sequence[SpeakerTurn] | None = None,
 ) -> Transcript:
-    samples = _read_samples(audio)
+    samples = read_samples(audio)
     state = _PipelineState(
         words=[],
         sample_count=audio.sample_count,
@@ -168,7 +178,14 @@ def transcribe(
     transcript = Transcript(
         language=state.language or "auto",
         duration=audio.duration,
-        segments=_sentence_segments(state.words),
+        segments=(
+            _sentence_segments(state.words)
+            if speaker_turns is None
+            else _sentence_segments(
+                state.words,
+                assign_speakers(state.words, speaker_turns),
+            )
+        ),
     )
     _emit_activity(
         activity,
@@ -186,7 +203,7 @@ def transcribe(
     return transcript
 
 
-def _read_samples(audio: PreparedAudio) -> FloatSamples:
+def read_samples(audio: PreparedAudio) -> FloatSamples:
     try:
         with wave.open(str(audio.path), "rb") as wav_file:
             raw_samples = wav_file.readframes(wav_file.getnframes())
@@ -384,23 +401,118 @@ def _append_monotonic(
         previous_end = word.end
 
 
-def _sentence_segments(words: list[WordEvent]) -> tuple[Segment, ...]:
+def assign_speakers(
+    words: Sequence[WordEvent],
+    turns: Sequence[SpeakerTurn],
+) -> tuple[int, ...]:
+    """Label each word with one speaker, numbered 0, 1, 2 by first appearance.
+
+    The speaker whose turns cover most of the word wins. Ties go to a speaker
+    active at the word midpoint, then the earliest first turn, then the smaller
+    raw id; a word no turn covers takes the nearest turn.
+    """
+    if not words:
+        return ()
+    if not turns:
+        return (0,) * len(words)
+    unions = _speaker_unions(turns)
+    labels: dict[int, int] = {}
+    return tuple(
+        labels.setdefault(_word_speaker(word, turns, unions), len(labels))
+        for word in words
+    )
+
+
+def _speaker_unions(turns: Sequence[SpeakerTurn]) -> dict[int, list[_Interval]]:
+    """Merge each speaker's overlapping or touching turns into sorted disjoint
+    half-open intervals, so overlapping turns never count twice."""
+    unions: dict[int, list[_Interval]] = {}
+    for turn in sorted(turns, key=lambda turn: (turn.speaker, turn.start)):
+        intervals = unions.setdefault(turn.speaker, [])
+        if intervals and turn.start <= intervals[-1][1]:
+            start, end = intervals[-1]
+            intervals[-1] = (start, max(end, turn.end))
+        else:
+            intervals.append((turn.start, turn.end))
+    return unions
+
+
+def _word_speaker(
+    word: WordEvent,
+    turns: Sequence[SpeakerTurn],
+    unions: dict[int, list[_Interval]],
+) -> int:
+    coverage = {speaker: _coverage(word, union) for speaker, union in unions.items()}
+    best = max(coverage.values())
+    midpoint = (word.start + word.end) / 2
+    if best > 0:
+        leaders = [speaker for speaker, covered in coverage.items() if covered == best]
+        at_midpoint = [speaker for speaker in leaders if _contains(unions[speaker], midpoint)]
+        return min(
+            at_midpoint or leaders,
+            key=lambda speaker: (unions[speaker][0][0], speaker),
+        )
+    nearest = min(
+        turns,
+        key=lambda turn: (_turn_distance(turn, midpoint), turn.start, turn.speaker),
+    )
+    return nearest.speaker
+
+
+def _coverage(word: WordEvent, union: list[_Interval]) -> float:
+    if word.end > word.start:
+        covered = 0.0
+        index = bisect_right(union, word.start, key=lambda interval: interval[1])
+        while index < len(union) and union[index][0] < word.end:
+            start, end = union[index]
+            covered += min(end, word.end) - max(start, word.start)
+            index += 1
+        return covered
+    return 1.0 if _contains(union, word.start) else 0.0
+
+
+def _contains(union: list[_Interval], point: float) -> bool:
+    index = bisect_right(union, point, key=lambda interval: interval[1])
+    return index < len(union) and union[index][0] <= point
+
+
+def _turn_distance(turn: SpeakerTurn, point: float) -> float:
+    if turn.start <= point < turn.end:
+        return 0.0
+    return min(abs(point - turn.start), abs(point - turn.end))
+
+
+def _sentence_segments(
+    words: list[WordEvent],
+    speakers: Sequence[int] | None = None,
+) -> tuple[Segment, ...]:
+    labels: Sequence[int | None] = [None] * len(words) if speakers is None else speakers
     segments: list[Segment] = []
     sentence: list[WordEvent] = []
-    for word in words:
+    sentence_speaker: int | None = None
+    for word, speaker in zip(words, labels, strict=True):
+        if sentence and speaker != sentence_speaker:
+            segments.append(_segment(len(segments), sentence, speaker=sentence_speaker))
+            sentence = []
         sentence.append(word)
+        sentence_speaker = speaker
         if word.text[-1:] in SENTENCE_PUNCTUATION:
-            segments.append(_segment(len(segments), sentence))
+            segments.append(_segment(len(segments), sentence, speaker=sentence_speaker))
             sentence = []
     if sentence:
-        segments.append(_segment(len(segments), sentence))
+        segments.append(_segment(len(segments), sentence, speaker=sentence_speaker))
     return tuple(segments)
 
 
-def _segment(segment_id: int, words: list[WordEvent]) -> Segment:
+def _segment(
+    segment_id: int,
+    words: list[WordEvent],
+    speaker: int | None = None,
+) -> Segment:
     return Segment(
         id=segment_id,
         start=words[0].start,
         end=words[-1].end,
         text=" ".join(word.text for word in words),
+        speaker=speaker,
     )
