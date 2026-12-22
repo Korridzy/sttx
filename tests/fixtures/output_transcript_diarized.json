@@ -1,0 +1,29 @@
+{
+  "task": "transcribe",
+  "language": "en",
+  "duration": 3.2,
+  "text": "We can да continue.",
+  "segments": [
+    {
+      "id": 0,
+      "start": 0.0,
+      "end": 1.2,
+      "text": "We can",
+      "speaker": "SPEAKER_00"
+    },
+    {
+      "id": 1,
+      "start": 1.3,
+      "end": 1.5,
+      "text": "да",
+      "speaker": "SPEAKER_01"
+    },
+    {
+      "id": 2,
+      "start": 1.6,
+      "end": 3.2,
+      "text": "continue.",
+      "speaker": "SPEAKER_00"
+    }
+  ]
+}

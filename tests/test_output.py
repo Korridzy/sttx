@@ -12,6 +12,7 @@ from sttx.output import (
     Segment,
     Transcript,
     output_paths,
+    speaker_label,
     write_outputs,
 )
 
@@ -23,6 +24,18 @@ def russian_transcript() -> Transcript:
         segments=(
             Segment(id=0, start=0.004, end=1.234, text="  Привет\t\nмир  "),
             Segment(id=1, start=2.345, end=12.345, text="Финальная   фраза без точки"),
+        ),
+    )
+
+
+def diarized_transcript() -> Transcript:
+    return Transcript(
+        language="en",
+        duration=3.2,
+        segments=(
+            Segment(id=0, start=0.0, end=1.2, text="We can", speaker=0),
+            Segment(id=1, start=1.3, end=1.5, text="да", speaker=1),
+            Segment(id=2, start=1.6, end=3.2, text="continue.", speaker=0),
         ),
     )
 
@@ -326,3 +339,123 @@ def test_timestamp_staging_files_are_cleaned_on_failure(
     assert paths.json_path.read_text(encoding="utf-8") != "stale json"
     assert paths.txt_path.read_text(encoding="utf-8") == "stale txt"
     assert not list(tmp_path.glob(".atomic.*.tmp"))
+
+
+def test_diarized_json_bytes_match_golden_fixture(tmp_path: Path) -> None:
+    # Given: a diarized transcript and its golden bytes with a raw UTF-8 Cyrillic word.
+    paths = output_paths(Path("talk.mp4"), outdir=tmp_path, name="diarized", cwd=tmp_path)
+    expected_json = Path("tests/fixtures/output_transcript_diarized.json").read_bytes()
+    assert "да".encode() in expected_json
+
+    # When: the transcript is written.
+    write_outputs(diarized_transcript(), paths)
+
+    # Then: each segment object ends with its speaker label and the bytes match exactly.
+    assert paths.json_path.read_bytes() == expected_json
+
+
+def test_diarized_json_is_identical_with_and_without_timestamps(tmp_path: Path) -> None:
+    # Given: one diarized transcript written in both TXT modes.
+    plain_paths = output_paths(Path("talk.mp4"), tmp_path, "plain", tmp_path)
+    timestamp_paths = output_paths(Path("talk.mp4"), tmp_path, "timestamp", tmp_path)
+
+    # When: the plain and timestamp modes write their outputs.
+    write_outputs(diarized_transcript(), plain_paths, timestamps=False)
+    write_outputs(diarized_transcript(), timestamp_paths, timestamps=True)
+
+    # Then: the timestamp flag cannot change the JSON bytes.
+    assert timestamp_paths.json_path.read_bytes() == plain_paths.json_path.read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("timestamps", "expected_txt"),
+    [
+        (False, "SPEAKER_00: We can\nSPEAKER_01: да\nSPEAKER_00: continue."),
+        (
+            True,
+            (
+                "[00:00:00.000 --> 00:00:01.200] SPEAKER_00: We can\n"
+                "[00:00:01.300 --> 00:00:01.500] SPEAKER_01: да\n"
+                "[00:00:01.600 --> 00:00:03.200] SPEAKER_00: continue."
+            ),
+        ),
+    ],
+)
+def test_diarized_txt_prefixes_each_line_with_its_speaker_label(
+    tmp_path: Path,
+    timestamps: bool,
+    expected_txt: str,
+) -> None:
+    # Given: a diarized transcript whose first speaker returns after the second.
+    paths = output_paths(Path("talk.mp4"), tmp_path, f"txt-{timestamps}", tmp_path)
+
+    # When: it is written in plain or timestamp mode.
+    write_outputs(diarized_transcript(), paths, timestamps=timestamps)
+
+    # Then: the label follows any timestamp and TXT has no trailing newline.
+    assert paths.txt_path.read_bytes() == expected_txt.encode()
+
+
+@pytest.mark.parametrize(
+    ("timestamps", "expected_txt"),
+    [
+        (False, "SPEAKER_00: first\nSPEAKER_00: last"),
+        (
+            True,
+            (
+                "[00:00:00.000 --> 00:00:01.000] SPEAKER_00: first\n"
+                "[00:00:02.000 --> 00:00:03.000] SPEAKER_00: last"
+            ),
+        ),
+    ],
+)
+def test_diarized_segment_with_empty_normalized_text_yields_no_txt_line(
+    tmp_path: Path,
+    timestamps: bool,
+    expected_txt: str,
+) -> None:
+    # Given: a labelled middle segment whose text normalizes to empty.
+    transcript = Transcript(
+        language="en",
+        duration=3.0,
+        segments=(
+            Segment(id=0, start=0.0, end=1.0, text="first", speaker=0),
+            Segment(id=1, start=1.0, end=2.0, text=" \t\n ", speaker=1),
+            Segment(id=2, start=2.0, end=3.0, text="last", speaker=0),
+        ),
+    )
+    paths = output_paths(Path("talk.mp4"), tmp_path, f"empty-{timestamps}", tmp_path)
+
+    # When: the transcript is written.
+    write_outputs(transcript, paths, timestamps=timestamps)
+
+    # Then: TXT skips it without a bare label, while JSON keeps the labelled segment.
+    assert paths.txt_path.read_bytes() == expected_txt.encode()
+    assert read_json(paths.json_path)["segments"] == [
+        {"id": 0, "start": 0.0, "end": 1.0, "text": "first", "speaker": "SPEAKER_00"},
+        {"id": 1, "start": 1.0, "end": 2.0, "text": "", "speaker": "SPEAKER_01"},
+        {"id": 2, "start": 2.0, "end": 3.0, "text": "last", "speaker": "SPEAKER_00"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("speaker", "expected"),
+    [(0, "SPEAKER_00"), (7, "SPEAKER_07"), (99, "SPEAKER_99"), (100, "SPEAKER_100")],
+)
+def test_speaker_label_pads_to_two_digits_and_widens_past_ninety_nine(
+    speaker: int,
+    expected: str,
+) -> None:
+    # Given: raw speaker indexes around the padding boundary.
+    # When/Then: the label is zero-padded to two digits and never truncated.
+    assert speaker_label(speaker) == expected
+
+
+def test_segment_json_gains_a_speaker_key_only_when_a_speaker_is_set() -> None:
+    # Given: segments with no speaker and with the falsy speaker index zero.
+    unlabelled = Segment(0, 0.0, 1.0, "x")
+    first_speaker = Segment(0, 0.0, 1.0, "x", 0)
+
+    # When/Then: the disabled path keeps the four keys and zero still adds the fifth.
+    assert list(unlabelled.to_dict()) == ["id", "start", "end", "text"]
+    assert list(first_speaker.to_dict()) == ["id", "start", "end", "text", "speaker"]

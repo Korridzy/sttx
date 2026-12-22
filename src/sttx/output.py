@@ -5,7 +5,7 @@ import os
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, Protocol, TypedDict
+from typing import Final, NotRequired, Protocol, TypedDict
 
 JSON_SUFFIX: Final = ".json"
 TXT_SUFFIX: Final = ".txt"
@@ -18,6 +18,7 @@ class SegmentJson(TypedDict):
     start: float
     end: float
     text: str
+    speaker: NotRequired[str]
 
 
 class TranscriptJson(TypedDict):
@@ -52,14 +53,18 @@ class Segment:
     start: float
     end: float
     text: str
+    speaker: int | None = None
 
     def to_dict(self) -> SegmentJson:
-        return {
+        payload: SegmentJson = {
             "id": self.id,
             "start": round(self.start, 2),
             "end": round(self.end, 2),
             "text": normalize_segment_text(self.text),
         }
+        if self.speaker is not None:
+            payload["speaker"] = speaker_label(self.speaker)
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +111,16 @@ def normalize_segment_text(text: str) -> str:
     return " ".join(text.split())
 
 
+def speaker_label(speaker: int) -> str:
+    return f"SPEAKER_{speaker:02d}"
+
+
+def speaker_prefix(segment: Segment) -> str:
+    if segment.speaker is None:
+        return ""
+    return f"{speaker_label(segment.speaker)}: "
+
+
 def format_timestamp(seconds: float) -> str:
     total_milliseconds = round(seconds * 1_000)
     total_seconds, milliseconds = divmod(total_milliseconds, 1_000)
@@ -116,7 +131,7 @@ def format_timestamp(seconds: float) -> str:
 
 def timestamped_text(transcript: Transcript) -> str:
     return "\n".join(
-        f"[{format_timestamp(segment.start)} --> {format_timestamp(segment.end)}] {text}"
+        f"[{format_timestamp(segment.start)} --> {format_timestamp(segment.end)}] {speaker_prefix(segment)}{text}"
         for segment in transcript.segments
         if (text := normalize_segment_text(segment.text))
     )
@@ -124,7 +139,7 @@ def timestamped_text(transcript: Transcript) -> str:
 
 def plain_text(transcript: Transcript) -> str:
     return "\n".join(
-        text
+        f"{speaker_prefix(segment)}{text}"
         for segment in transcript.segments
         if (text := normalize_segment_text(segment.text))
     )
