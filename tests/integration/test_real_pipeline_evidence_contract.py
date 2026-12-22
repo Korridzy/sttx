@@ -11,11 +11,24 @@ from collections.abc import Mapping
 import pytest
 
 from .real_pipeline_artifacts import JsonValue, json_mapping
+from .real_pipeline_diarization import fetch_pinned
 from .real_pipeline_evidence_contract import (
     EvidenceContractError,
     assert_todo10_contract,
 )
 from .real_pipeline_signal_process import FifoBarrier
+
+
+def test_fetch_pinned_rejects_wrong_digest_without_publishing(tmp_path: Path) -> None:
+    source = tmp_path / "source.wav"
+    _ = source.write_bytes(b"unexpected content")
+    destination = tmp_path / "fixture.wav"
+
+    with pytest.raises(AssertionError, match="SHA-256 mismatch"):
+        fetch_pinned(source.as_uri(), "0" * 64, destination)
+
+    assert not destination.exists()
+    assert list(tmp_path.iterdir()) == [source]
 
 
 def test_fifo_barrier_waits_for_child_record(tmp_path: Path) -> None:

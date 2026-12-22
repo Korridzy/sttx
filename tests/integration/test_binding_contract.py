@@ -8,6 +8,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import time
 import wave
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -20,9 +21,13 @@ import pytest
 import sherpa_onnx
 from huggingface_hub import hf_hub_download
 
+from sttx import asr, backend_contract, diarization, model
 from sttx.audio import PreparedAudio, normalize_media
 from sttx.backend_contract import ENCODER_FRAME, PARAKEET_REVISION
 from sttx.model import PARAKEET_REPO_ID, SILERO_URL, ModelBundle, resolve_bundle
+
+from .real_pipeline_diarization import diarization_asset_identity, fetch_pinned
+from .real_pipeline_runner import sanitized_env
 
 SAMPLE_RATE = 16_000
 CONTROL_TOKENS = frozenset({"", "<blk>", "<blank>", "<s>", "</s>", "<unk>"})
@@ -331,10 +336,98 @@ def _bundle_identity(bundle: ModelBundle, commit: str) -> dict[str, JsonValue]:
     }
 
 
+def _probe_configuration(
+    name: backend_contract.SpeakerModel, cache: Path, audio: PreparedAudio,
+) -> Mapping[str, JsonValue]:
+    assets = model.resolve_diarization_assets(name, _cache_dir=cache)
+    assert assets.speaker_model == name
+    identities = diarization_asset_identity(assets)
+    for role, pin in (
+        ("segmentation", backend_contract.DIARIZATION_SEGMENTATION),
+        ("embedding", backend_contract.DIARIZATION_EMBEDDINGS[name]),
+    ):
+        identity = identities[role]
+        assert identity["path"] == identity["resolved_path"] == str(cache / pin["filename"])
+        assert identity["sha256"] == pin["sha256"]
+
+    values = diarization._config_values(name, -1)
+    config = sherpa_onnx.OfflineSpeakerDiarizationConfig(
+        segmentation=sherpa_onnx.OfflineSpeakerSegmentationModelConfig(
+            pyannote=sherpa_onnx.OfflineSpeakerSegmentationPyannoteModelConfig(
+                model=str(assets.segmentation), window_shift_ratio=values["window_shift_ratio"],
+            ),
+            num_threads=values["num_threads"],
+            debug=values["debug"],
+            provider=values["provider"],
+        ),
+        embedding=sherpa_onnx.SpeakerEmbeddingExtractorConfig(
+            model=str(assets.embedding),
+            num_threads=values["num_threads"],
+            debug=values["debug"],
+            provider=values["provider"],
+        ),
+        clustering=sherpa_onnx.FastClusteringConfig(
+            num_clusters=values["num_clusters"], threshold=values["threshold"],
+        ),
+        min_duration_on=values["min_duration_on"],
+        min_duration_off=values["min_duration_off"],
+    )
+    assert config.validate()
+    diarizer = sherpa_onnx.OfflineSpeakerDiarization(config)
+    assert diarizer.sample_rate == SAMPLE_RATE
+    samples = asr.read_samples(audio)
+    started = time.monotonic()
+    result = diarizer.process(samples)
+    wall_seconds = time.monotonic() - started
+    turns: list[diarization.RawTurn] = []
+    for turn in result.sort_by_start_time():
+        assert type(turn.start) is float
+        assert type(turn.end) is float
+        assert type(turn.speaker) is int
+        turns.append((turn.start, turn.end, turn.speaker))
+    assert turns, name
+    distinct_speakers = len({speaker for _, _, speaker in turns})
+    assert distinct_speakers == 2, (name, turns)
+    assert diarization.diarize(audio, assets) == diarization.validate_turns(turns, audio.duration)
+    return {
+        "assets": identities,
+        "settings": {
+            "num_threads": values["num_threads"],
+            "provider": values["provider"],
+            "debug": values["debug"],
+            "window_shift_ratio": values["window_shift_ratio"],
+            "min_duration_on": values["min_duration_on"],
+            "min_duration_off": values["min_duration_off"],
+            "num_clusters": values["num_clusters"],
+            "threshold": values["threshold"],
+        },
+        "turns": turns,
+        "distinct_speakers": distinct_speakers,
+        "wall_seconds": wall_seconds,
+    }
+
+
+def _probe_diarization(root: Path) -> Mapping[str, JsonValue]:
+    fixture = root / "two-speakers.wav"
+    url = backend_contract.DIARIZATION_FIXTURE_URL
+    fetch_pinned(url, backend_contract.DIARIZATION_FIXTURE_SHA256, fixture)
+    configurations: dict[str, JsonValue] = {}
+    with normalize_media(fixture) as audio:
+        for name in backend_contract.SPEAKER_MODELS:
+            configurations[name] = _probe_configuration(name, root / "diarization", audio)
+    assert not audio.path.exists()
+    assert set(configurations) == {"titanet-small", "eres2net-base"}
+    return {
+        "fixture": {"url": url, "size": fixture.stat().st_size, "sha256": _sha256(fixture)},
+        "configurations": configurations,
+    }
+
+
 @pytest.mark.integration
 def test_current_binding_and_model_contract(
     tmp_path: Path,
     write_identity_json: IdentityWriter,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     wav_cache = tmp_path / "wav-cache"
     evidence: dict[str, JsonValue] = {
@@ -350,6 +443,8 @@ def test_current_binding_and_model_contract(
     failure: str | None = None
     prepared: PreparedAudio | None = None
     try:
+        for key, value in sanitized_env(wav_cache).values.items():
+            monkeypatch.setenv(key, value)
         bundle = resolve_bundle()
         commit = _snapshot_commit(bundle)
         assert commit == PARAKEET_REVISION, (commit, PARAKEET_REVISION)
@@ -491,6 +586,7 @@ def test_current_binding_and_model_contract(
                 "grammar_verdict": "pass",
             }
         )
+        evidence["diarization"] = _probe_diarization(wav_cache)
         evidence["gate"] = {"verdict": "pass", "assertion": "all"}
     except Exception as error:  # noqa: BROAD_EXCEPT_OK
         failure = f"{type(error).__name__}: {error}"
@@ -516,3 +612,4 @@ def test_current_binding_and_model_contract(
         write_identity_json(evidence)
 
     assert failure is None, failure
+    assert not wav_cache.exists()
