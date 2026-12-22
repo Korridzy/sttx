@@ -36,6 +36,7 @@ BACKEND_FILES: Final = frozenset(
         "tests/integration/test_qualification_recording.py",
         "tests/integration/test_qualification_lifecycle.py",
         "tests/integration/qualified_backend.json",
+        "tests/integration/real_pipeline_diarization.py",
     }
 )
 
@@ -93,6 +94,7 @@ REQUIRED_FILES = frozenset(
         "tests/integration/test_qualification_recording.py",
         "tests/integration/test_qualification_lifecycle.py",
         "tests/integration/qualified_backend.json",
+        "tests/integration/real_pipeline_diarization.py",
     }
 ) | AUTOMATION_FILES
 FORBIDDEN_PREFIXES = (

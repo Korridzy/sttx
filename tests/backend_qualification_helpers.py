@@ -28,7 +28,8 @@ SOURCES: Final = (SCRIPT, "tests/integration/timing_lattice.py",
     "tests/integration/real_pipeline_evidence_contract.py", "tests/integration/real_pipeline_media.py",
     "tests/integration/real_pipeline_observability.py", "tests/integration/real_pipeline_runner.py",
     "tests/integration/real_pipeline_signal_process.py", "tests/integration/real_pipeline_signals.py",
-    "tests/integration/real_pipeline_trace.py")
+    "tests/integration/real_pipeline_trace.py",
+    "src/sttx/diarization.py", "tests/integration/real_pipeline_diarization.py")
 
 
 def invoke(root: Path, *arguments: str) -> subprocess.CompletedProcess[str]:

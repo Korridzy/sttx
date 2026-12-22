@@ -1,7 +1,7 @@
 """Read-only qualification identity. Print permits an absent future gate only.
 
 Run with Python 3.11+ (including -I -S); no installed distribution is required.
-Qualification checks require all twenty-six sources. Only trusted pure helpers
+Qualification checks require all twenty-eight sources. Only trusted pure helpers
 and the contract are executed; historical/base modules are never loaded.
 """
 from __future__ import annotations
@@ -41,7 +41,8 @@ SOURCES: Final = ("scripts/compute_backend_fingerprint.py", "tests/integration/t
     "tests/integration/real_pipeline_evidence_contract.py", "tests/integration/real_pipeline_media.py",
     "tests/integration/real_pipeline_observability.py", "tests/integration/real_pipeline_runner.py",
     "tests/integration/real_pipeline_signal_process.py", "tests/integration/real_pipeline_signals.py",
-    "tests/integration/real_pipeline_trace.py")
+    "tests/integration/real_pipeline_trace.py",
+    "src/sttx/diarization.py", "tests/integration/real_pipeline_diarization.py")
 
 
 def _load(path: Path, **bindings: ModuleType) -> ModuleType:
