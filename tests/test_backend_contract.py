@@ -5,7 +5,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Final, TypeAlias, get_type_hints
+from typing import Final, TypeAlias, get_args, get_type_hints
 
 import pytest
 
@@ -50,6 +50,49 @@ EXPECTED_PAYLOAD: Final[dict[str, JsonValue]] = {
         "model": {"sample_rate": 16000, "num_threads": 1, "provider": "cpu", "debug": False},
         "detector": {"buffer_size_in_seconds": 240.0},
     },
+    "speaker_models": ["titanet-small", "eres2net-base"],
+    "default_speaker_model": "titanet-small",
+    "diarization_segmentation": {
+        "filename": "model.onnx",
+        "url": (
+            "https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/"
+            + "9403a6902bb58e3d5ae8c7e77c3422de279db2e0/model.onnx"
+        ),
+        "sha256": "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079",
+    },
+    "diarization_embeddings": {
+        "titanet-small": {
+            "filename": "nemo_en_titanet_small.onnx",
+            "url": (
+                "https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/"
+                + "7829dca2f727a909e19d85983779c16db91a8f98/nemo_en_titanet_small.onnx"
+            ),
+            "sha256": "ad4a1802485d8b34c722d2a9d04249662f2ece5d28a7a039063ca22f515a789e",
+        },
+        "eres2net-base": {
+            "filename": "3dspeaker_speech_eres2net_base_200k_sv_zh-cn_16k-common.onnx",
+            "url": (
+                "https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/"
+                + "7829dca2f727a909e19d85983779c16db91a8f98/"
+                + "3dspeaker_speech_eres2net_base_200k_sv_zh-cn_16k-common.onnx"
+            ),
+            "sha256": "78d4730ad5a6dc1ed86914e2d76c796c6bfc6852f558dd1cbb9b16abd3c3f672",
+        },
+    },
+    "diarization_settings": {
+        "num_threads": 1,
+        "provider": "cpu",
+        "debug": False,
+        "window_shift_ratio": 0.1,
+        "min_duration_on": 0.3,
+        "min_duration_off": 0.5,
+    },
+    "diarization_cluster_thresholds": {"titanet-small": 0.8, "eres2net-base": 0.7},
+    "diarization_fixture_url": (
+        "https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/"
+        + "7829dca2f727a909e19d85983779c16db91a8f98/3-two-speakers-en.wav"
+    ),
+    "diarization_fixture_sha256": "55d9670ca28c94a8fca6dfba3b861e40105bcc5fd3049abed33063450f584a4c",
 }
 
 
@@ -90,6 +133,14 @@ def test_public_constants_when_exported(monkeypatch: pytest.MonkeyPatch) -> None
         "qualified_runs_sha256": contract.QUALIFIED_RUNS_SHA256,
         "recognizer_settings": contract.RECOGNIZER_SETTINGS,
         "vad_settings": contract.VAD_SETTINGS,
+        "speaker_models": contract.SPEAKER_MODELS,
+        "default_speaker_model": contract.DEFAULT_SPEAKER_MODEL,
+        "diarization_segmentation": contract.DIARIZATION_SEGMENTATION,
+        "diarization_embeddings": contract.DIARIZATION_EMBEDDINGS,
+        "diarization_settings": contract.DIARIZATION_SETTINGS,
+        "diarization_cluster_thresholds": contract.DIARIZATION_CLUSTER_THRESHOLDS,
+        "diarization_fixture_url": contract.DIARIZATION_FIXTURE_URL,
+        "diarization_fixture_sha256": contract.DIARIZATION_FIXTURE_SHA256,
     }
 
     assert set(exported) == expected_names
@@ -107,12 +158,23 @@ def test_settings_when_typed_have_exact_required_nested_keys() -> None:
     }
     expected_model = {"sample_rate": int, "num_threads": int, "provider": str, "debug": bool}
     expected_detector = {"buffer_size_in_seconds": float}
+    expected_asset = {"filename": str, "url": str, "sha256": str}
+    expected_diarization = {
+        "num_threads": int,
+        "provider": str,
+        "debug": bool,
+        "window_shift_ratio": float,
+        "min_duration_on": float,
+        "min_duration_off": float,
+    }
 
     settings_types = (
         (contract.RecognizerSettings, expected_recognizer, contract.RECOGNIZER_SETTINGS),
         (contract.SileroSettings, expected_silero, contract.VAD_SETTINGS["silero"]),
         (contract.VadModelSettings, expected_model, contract.VAD_SETTINGS["model"]),
         (contract.VadDetectorSettings, expected_detector, contract.VAD_SETTINGS["detector"]),
+        (contract.PinnedAsset, expected_asset, contract.DIARIZATION_SEGMENTATION),
+        (contract.DiarizationSettings, expected_diarization, contract.DIARIZATION_SETTINGS),
     )
 
     for settings_type, expected, settings in settings_types:
@@ -126,6 +188,25 @@ def test_settings_when_typed_have_exact_required_nested_keys() -> None:
     }
     assert contract.VadSettings.__required_keys__ == {"silero", "model", "detector"}
     assert set(contract.VAD_SETTINGS) == {"silero", "model", "detector"}
+    assert get_args(contract.SpeakerModel) == ("titanet-small", "eres2net-base")
+    assert contract.SPEAKER_MODELS == ("titanet-small", "eres2net-base")
+
+
+def test_diarization_payload_when_built_keeps_required_key_order() -> None:
+    payload = contract.contract_payload()
+    keys = list(payload)
+    index = keys.index("vad_settings")
+
+    assert keys[index + 1:] == [
+        "speaker_models",
+        "default_speaker_model",
+        "diarization_segmentation",
+        "diarization_embeddings",
+        "diarization_settings",
+        "diarization_cluster_thresholds",
+        "diarization_fixture_url",
+        "diarization_fixture_sha256",
+    ]
 
 
 def _assert_digest_format(digest: str) -> None:
@@ -135,12 +216,48 @@ def _assert_digest_format(digest: str) -> None:
 def test_identities_when_published_have_complete_hex_formats() -> None:
     payload = contract.contract_payload()
 
-    digests = [*payload["parakeet_sha256"].values(), payload["silero_sha256"], payload["fixture_sha256"]]
+    assets = (contract.DIARIZATION_SEGMENTATION, *contract.DIARIZATION_EMBEDDINGS.values())
+    digests = [
+        *payload["parakeet_sha256"].values(),
+        payload["silero_sha256"],
+        payload["fixture_sha256"],
+        *(asset["sha256"] for asset in assets),
+        contract.DIARIZATION_FIXTURE_SHA256,
+    ]
+    urls = (
+        *((asset["url"], asset["filename"]) for asset in assets),
+        (contract.DIARIZATION_FIXTURE_URL, "3-two-speakers-en.wav"),
+    )
 
     for digest in digests:
         _assert_digest_format(digest)
     for revision in (payload["parakeet_revision"], payload["fixture_revision"]):
         assert re.fullmatch(r"[0-9a-f]{40}", revision) is not None
+    for url, filename in urls:
+        assert re.match(r"^https://huggingface\.co/.+/resolve/[0-9a-f]{40}/", url) is not None
+        assert url.endswith(filename)
+
+
+def test_diarization_payload_when_mutated_does_not_change_constants() -> None:
+    payload = contract.contract_payload()
+    _ = payload["speaker_models"].pop()
+    payload["default_speaker_model"] = "eres2net-base"
+    payload["diarization_segmentation"]["filename"] = "changed.onnx"
+    for speaker_model in contract.SPEAKER_MODELS:
+        payload["diarization_embeddings"][speaker_model]["filename"] = "changed.onnx"
+    payload["diarization_settings"]["num_threads"] = 4
+    payload["diarization_cluster_thresholds"]["titanet-small"] = 0.1
+    payload["diarization_fixture_url"] = "https://example.com/changed.wav"
+    payload["diarization_fixture_sha256"] = "0" * 64
+
+    assert contract.SPEAKER_MODELS == ("titanet-small", "eres2net-base")
+    assert contract.DEFAULT_SPEAKER_MODEL == "titanet-small"
+    assert contract.DIARIZATION_SEGMENTATION == EXPECTED_PAYLOAD["diarization_segmentation"]
+    assert contract.DIARIZATION_EMBEDDINGS == EXPECTED_PAYLOAD["diarization_embeddings"]
+    assert contract.DIARIZATION_SETTINGS == EXPECTED_PAYLOAD["diarization_settings"]
+    assert contract.DIARIZATION_CLUSTER_THRESHOLDS == {"titanet-small": 0.8, "eres2net-base": 0.7}
+    assert contract.DIARIZATION_FIXTURE_URL == EXPECTED_PAYLOAD["diarization_fixture_url"]
+    assert contract.DIARIZATION_FIXTURE_SHA256 == EXPECTED_PAYLOAD["diarization_fixture_sha256"]
 
 
 def test_digest_format_when_synthetic_length_is_mutated_rejects() -> None:

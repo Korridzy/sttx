@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-from typing import Final, TypedDict
+from typing import Final, Literal, TypeAlias, TypedDict
+
+
+SpeakerModel: TypeAlias = Literal["titanet-small", "eres2net-base"]
 
 
 class RecognizerSettings(TypedDict):
@@ -37,6 +40,21 @@ class VadSettings(TypedDict):
     detector: VadDetectorSettings
 
 
+class PinnedAsset(TypedDict):
+    filename: str
+    url: str
+    sha256: str
+
+
+class DiarizationSettings(TypedDict):
+    num_threads: int
+    provider: str
+    debug: bool
+    window_shift_ratio: float
+    min_duration_on: float
+    min_duration_off: float
+
+
 PARAKEET_REPO_ID: Final = "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"
 PARAKEET_REVISION: Final = "2bda32ec70b097a55adaa07d9a7173915b43cc78"
 PARAKEET_FILENAMES: Final = (
@@ -54,6 +72,53 @@ PARAKEET_SHA256: Final[dict[str, str]] = {
 SILERO_FILENAME: Final = "silero_vad.onnx"
 SILERO_URL: Final = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
 SILERO_SHA256: Final = "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"
+
+SPEAKER_MODELS: Final[tuple[SpeakerModel, ...]] = ("titanet-small", "eres2net-base")
+DEFAULT_SPEAKER_MODEL: Final[SpeakerModel] = "titanet-small"
+DIARIZATION_SEGMENTATION: Final[PinnedAsset] = {
+    "filename": "model.onnx",
+    "url": (
+        "https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/"
+        + "9403a6902bb58e3d5ae8c7e77c3422de279db2e0/model.onnx"
+    ),
+    "sha256": "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079",
+}
+DIARIZATION_EMBEDDINGS: Final[dict[SpeakerModel, PinnedAsset]] = {
+    "titanet-small": {
+        "filename": "nemo_en_titanet_small.onnx",
+        "url": (
+            "https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/"
+            + "7829dca2f727a909e19d85983779c16db91a8f98/nemo_en_titanet_small.onnx"
+        ),
+        "sha256": "ad4a1802485d8b34c722d2a9d04249662f2ece5d28a7a039063ca22f515a789e",
+    },
+    "eres2net-base": {
+        "filename": "3dspeaker_speech_eres2net_base_200k_sv_zh-cn_16k-common.onnx",
+        "url": (
+            "https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/"
+            + "7829dca2f727a909e19d85983779c16db91a8f98/"
+            + "3dspeaker_speech_eres2net_base_200k_sv_zh-cn_16k-common.onnx"
+        ),
+        "sha256": "78d4730ad5a6dc1ed86914e2d76c796c6bfc6852f558dd1cbb9b16abd3c3f672",
+    },
+}
+DIARIZATION_SETTINGS: Final[DiarizationSettings] = {
+    "num_threads": 1,
+    "provider": "cpu",
+    "debug": False,
+    "window_shift_ratio": 0.1,
+    "min_duration_on": 0.3,
+    "min_duration_off": 0.5,
+}
+DIARIZATION_CLUSTER_THRESHOLDS: Final[dict[SpeakerModel, float]] = {
+    "titanet-small": 0.8,
+    "eres2net-base": 0.7,
+}
+DIARIZATION_FIXTURE_URL: Final = (
+    "https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/"
+    + "7829dca2f727a909e19d85983779c16db91a8f98/3-two-speakers-en.wav"
+)
+DIARIZATION_FIXTURE_SHA256: Final = "55d9670ca28c94a8fca6dfba3b861e40105bcc5fd3049abed33063450f584a4c"
 
 FIXTURE_REPO_ID: Final = "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"
 FIXTURE_REVISION: Final = "2bda32ec70b097a55adaa07d9a7173915b43cc78"
@@ -117,6 +182,14 @@ class ContractPayload(TypedDict):
     qualified_runs_sha256: str
     recognizer_settings: RecognizerSettings
     vad_settings: VadSettings
+    speaker_models: list[SpeakerModel]
+    default_speaker_model: SpeakerModel
+    diarization_segmentation: PinnedAsset
+    diarization_embeddings: dict[SpeakerModel, PinnedAsset]
+    diarization_settings: DiarizationSettings
+    diarization_cluster_thresholds: dict[SpeakerModel, float]
+    diarization_fixture_url: str
+    diarization_fixture_sha256: str
 
 
 def contract_payload() -> ContractPayload:
@@ -146,4 +219,14 @@ def contract_payload() -> ContractPayload:
             "model": VAD_SETTINGS["model"].copy(),
             "detector": VAD_SETTINGS["detector"].copy(),
         },
+        "speaker_models": list(SPEAKER_MODELS),
+        "default_speaker_model": DEFAULT_SPEAKER_MODEL,
+        "diarization_segmentation": DIARIZATION_SEGMENTATION.copy(),
+        "diarization_embeddings": {
+            model: asset.copy() for model, asset in DIARIZATION_EMBEDDINGS.items()
+        },
+        "diarization_settings": DIARIZATION_SETTINGS.copy(),
+        "diarization_cluster_thresholds": DIARIZATION_CLUSTER_THRESHOLDS.copy(),
+        "diarization_fixture_url": DIARIZATION_FIXTURE_URL,
+        "diarization_fixture_sha256": DIARIZATION_FIXTURE_SHA256,
     }
