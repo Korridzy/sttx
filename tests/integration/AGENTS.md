@@ -23,8 +23,10 @@ observed evidence and must keep its assertions tied to those facts.
   It also owns the diarized CLI probes, resource measurements, and native
   worker stamping helper.
 - `real_pipeline_signals.py` and `real_pipeline_signal_process.py` own the
-  SIGINT and SIGTERM probes at HF acquisition, Silero staging, native decode,
-  diarization asset staging (`diarize_assets`), and native diarization (`diarize`).
+  SIGINT and SIGTERM probes at HF acquisition (`hf`), Silero staging (`silero`),
+  cancellable acquisition (`cancellable_acquisition`), native decode
+  (`native_decode`), diarization asset staging (`diarize_assets`), and native
+  diarization (`diarize`).
 - `real_pipeline_artifacts.py` owns paths, hashes, manifests, bundle copies,
   and atomic task evidence writes.
 - `real_pipeline_evidence_contract.py` rejects malformed or false-positive
@@ -46,16 +48,21 @@ observed evidence and must keep its assertions tied to those facts.
   segmentation file's inode and mtime and retain the first embedding.
   Write identity output atomically through the existing staging, fsync, and
   `os.replace` paths.
-- Signal probes must cover both signals at all five phases. HF requires live
-  partial runtime data and missing finals, Silero requires a nonempty `.tmp`
+- Signal probes must cover both signals at all six phases: `hf`, `silero`,
+  `cancellable_acquisition`, `native_decode`, `diarize_assets`, and `diarize`. HF
+  requires live partial runtime data and missing finals, Silero requires a nonempty `.tmp`
   staging file, and native decode requires proof that the signal arrived while the
   native call was executing: the child stamps the machine-wide monotonic clock at
   native entry and again in a finally clause at native return, the parent stamps it
   right after delivery, entry < sent < return must hold, and the interval must
-  cover most of an unsignalled control decode of the same media. A Python handler
+  cover at least half of an unsignalled control decode of the same media. A Python handler
   only runs once the native call returns, so neither an elapsed duration nor the
   ordering alone proves overlap; the control comparison closes the window between
-  the entry stamp and the native call itself.
+  the entry stamp and the native call itself. Cancellable acquisition requires the
+  CONNECT target to match the Silero host and port, the driver to be live at that
+  barrier, exactly one reported staging path whose basename starts with
+  `.silero_vad.onnx.` and ends with `.tmp`, and no staging files reported after
+  cancellation.
 - `diarize_assets` requires a nonempty staging file before delivery and no
   final or staging file afterwards. Native `diarize` uses a separate proof:
   an unsignalled control records entry and return stamps; an interrupted
