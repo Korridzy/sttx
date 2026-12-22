@@ -5,14 +5,14 @@ import json
 import os
 import select
 import signal
-import sys
-import time
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
+from multiprocessing.queues import Queue
 from pathlib import Path
 from typing import Final, Never
 
 import sttx.output as output_module
+from sttx import diarization, model
 from sttx.asr import ProgressCallback, SpeakerTurn
 from sttx.audio import PreparedAudio, normalize_media
 from sttx.asr_events import ActivityCallback
@@ -32,6 +32,8 @@ PHASES: Final = (
     "ffmpeg",
     "hf",
     "silero",
+    "diarize_assets",
+    "diarize",
     "decode",
     "before_replace",
     "between_replaces",
@@ -82,10 +84,33 @@ def _bundle(root: Path) -> ModelBundle:
     )
 
 
-def _block(ready: Path) -> None:
+def _block(ready: Path) -> Never:
     ready.write_text("ready", encoding="utf-8")
     while True:
-        time.sleep(60)
+        signal.pause()
+
+
+def _worker_ready(root: Path) -> Never:
+    _ = (root / "worker.pid").write_text(str(os.getpid()), encoding="utf-8")
+    _block(root / "ready")
+
+
+def _asset_worker(
+    _messages: Queue[model.DiarizationMessage],
+    token: str,
+    speaker_model: model.SpeakerModel,
+    cache_dir: Path,
+) -> None:
+    cache_dir.mkdir()
+    filename = model.DIARIZATION_EMBEDDINGS[speaker_model]["filename"]
+    _ = (cache_dir / f".{filename}.{token}.partial.tmp").write_bytes(b"partial")
+    _worker_ready(cache_dir.parent)
+
+
+def _inference_worker(
+    _messages: Queue[diarization.Message], request: diarization.Request,
+) -> None:
+    _worker_ready(Path(request[0]).parent)
 
 
 def _ffmpeg_environment(root: Path, ready: Path) -> None:
@@ -125,7 +150,6 @@ def _resolve_for_phase(phase: str, root: Path, ready: Path) -> ModelBundle:
                 return str(root / "missing-snapshot")
             _write_assets(partial, PARAKEET_FILENAMES[:-1])
             _block(ready)
-            return str(partial)
 
         return resolve_bundle(
             _snapshot_download=snapshot_download,
@@ -197,13 +221,6 @@ def _state(root: Path, phase: str, exit_code: int, restored: bool) -> dict[str, 
     }
 
 
-def _unexpected_diarization(
-    *_args: str | Path | None | PreparedAudio | DiarizationAssets,
-    **_kwargs: int | None | ProgressCallback,
-) -> Never:
-    raise AssertionError("unexpected diarization")
-
-
 def _execute(phase: str, root: Path) -> int:
     ready = root / "ready"
     media = root / "input.media"
@@ -232,6 +249,29 @@ def _execute(phase: str, root: Path) -> int:
                 ),
             )
         return PreparedAudio(path=prepared_path, sample_count=16_000)
+
+    def resolve_diarization(
+        speaker_model: model.SpeakerModel, directory: Path | None,
+    ) -> DiarizationAssets:
+        assert directory is None
+        if phase == "diarize_assets":
+            return model.resolve_diarization_assets_cancellable(
+                speaker_model, None, _cache_dir=root / "diarization", _worker=_asset_worker,
+            )
+        assert phase == "diarize"
+        return DiarizationAssets(root / "model.onnx", root / "embedding.onnx", speaker_model)
+
+    def diarize(
+        audio: PreparedAudio,
+        assets: DiarizationAssets,
+        *,
+        num_speakers: int | None,
+        progress: diarization.DiarizationProgress | None = None,
+    ) -> tuple[SpeakerTurn, ...]:
+        assert phase == "diarize"
+        return diarization.diarize(
+            audio, assets, num_speakers=num_speakers, progress=progress, _worker=_inference_worker,
+        )
 
     def transcribe(
         audio: PreparedAudio,
@@ -264,16 +304,19 @@ def _execute(phase: str, root: Path) -> int:
         signum: signal.getsignal(signum)
         for signum in (signal.SIGINT, signal.SIGTERM)
     }
+    argv = [str(media), "-o", "episode", "-d", str(outdir)]
+    if phase in {"diarize_assets", "diarize"}:
+        argv.append("--diarize")
     code = run(
-        [str(media), "-o", "episode", "-d", str(outdir)],
+        argv,
         _dependencies=RunnerDependencies(
             normalize_media=normalize_media if phase == "ffmpeg" else normalize,
             resolve_bundle=lambda _model_dir: _resolve_for_phase(phase, root, ready),
             make_recognizer=lambda bundle: bundle,
             make_vad=lambda bundle: bundle,
             transcribe=transcribe,
-            resolve_diarization=_unexpected_diarization,
-            diarize=_unexpected_diarization,
+            resolve_diarization=resolve_diarization,
+            diarize=diarize,
         ),
         _write_outputs=write_outputs,
         _cwd=root,

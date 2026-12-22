@@ -32,6 +32,7 @@ class SignalResult(TypedDict):
     stdout: str
     elapsed: float
     ffmpeg_pid: int | None
+    root: Path
 
 
 def _wait_for(path: Path, process: subprocess.Popen[str]) -> None:
@@ -109,6 +110,7 @@ def _run_signal(
     result.update(
         {
             "stdout": stdout,
+            "root": root,
             "stderr": stderr,
             "elapsed": elapsed,
             "process_exit": process.returncode,
@@ -131,6 +133,15 @@ def _assert_cancelled(result: SignalResult, signum: signal.Signals) -> None:
     assert result["prepared_exists"] is False
     assert result["handlers_restored"] is True
     assert result["hf_partial_valid"] is False
+    if result["phase"] in {"diarize_assets", "diarize"}:
+        assert result["stderr"] == f"error: cancelled by {signum.name}\n"
+        assert result["json"] == "old-json"
+        assert result["txt"] == "old-txt"
+        worker_pid = int((result["root"] / "worker.pid").read_text(encoding="utf-8"))
+        with pytest.raises(ProcessLookupError):
+            os.kill(worker_pid, 0)
+    if result["phase"] == "diarize_assets":
+        assert list((result["root"] / "diarization").iterdir()) == []
     if result["ffmpeg_pid"] is not None:
         with pytest.raises(ProcessLookupError):
             os.kill(result["ffmpeg_pid"], 0)

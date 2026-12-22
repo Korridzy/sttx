@@ -8,13 +8,15 @@ from pathlib import Path
 from typing import Final, Never
 
 import pytest
+import sherpa_onnx
 
 import sttx.cli as cli
+from sttx import diarization
 from sttx.asr import ProgressCallback, SpeakerTurn
 from sttx.audio import PreparedAudio, normalize_media
 from sttx.asr_events import ActivityCallback
 from sttx.cli import RunnerDependencies
-from sttx.model import DiarizationAssets, ModelBundle
+from sttx.model import DiarizationAssets, ModelBundle, ModelEnvironmentError, SpeakerModel
 from sttx.output import OutputPaths, Segment, Transcript
 
 SAMPLE_RATE: Final = 16_000
@@ -36,6 +38,8 @@ class GuardCounters:
     socket_attempts: int = 0
     real_recognizers: int = 0
     real_vads: int = 0
+    real_diarizers: int = 0
+    bundle_resolutions: int = 0
     injected_recognizers: int = 0
     injected_vads: int = 0
 
@@ -58,6 +62,9 @@ class RunContext:
     counters: GuardCounters
     silence: bool
     timestamps: bool = False
+    extra_args: tuple[str, ...] = ()
+    resolution_error: ModelEnvironmentError | None = None
+    inference_error: diarization.DiarizationError | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +82,10 @@ class RunResult:
     txt_path: Path | None
     prepared_path: Path | None
     prepared_header: tuple[int, int, int, int] | None
+    resolutions: tuple[tuple[SpeakerModel, Path | None], ...]
+    inferences: tuple[
+        tuple[Path, DiarizationAssets, int | None, diarization.DiarizationProgress | None], ...
+    ]
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,9 +142,15 @@ def install_runtime_guards(
         counters.real_vads += 1
         raise AssertionError("real VAD construction is forbidden")
 
+    def fail_diarization(*_args: Never, **_kwargs: Never) -> Never:
+        counters.real_diarizers += 1
+        raise AssertionError("real diarization is forbidden in offline CLI tests")
+
+    monkeypatch.setattr(diarization, "_spawn_context", fail_diarization)
+    monkeypatch.setattr(sherpa_onnx, "OfflineSpeakerDiarization", fail_diarization)
     monkeypatch.setattr(socket, "socket", fail_socket)
-    monkeypatch.setattr(cli.sherpa_onnx.OfflineRecognizer, "from_transducer", fail_recognizer)
-    monkeypatch.setattr(cli.sherpa_onnx, "VoiceActivityDetector", fail_vad)
+    monkeypatch.setattr(sherpa_onnx.OfflineRecognizer, "from_transducer", fail_recognizer)
+    monkeypatch.setattr(sherpa_onnx, "VoiceActivityDetector", fail_vad)
 
 
 def bundle_from_tmp(tmp_path: Path) -> ModelBundle:
@@ -161,6 +178,42 @@ def run_success(context: RunContext) -> RunResult:
     paths = expected_paths(context.cwd, context.case)
     seen_prepared: list[PreparedAudio] = []
     seen_header: list[tuple[int, int, int, int]] = []
+    resolutions: list[tuple[SpeakerModel, Path | None]] = []
+    inferences: list[
+        tuple[Path, DiarizationAssets, int | None, diarization.DiarizationProgress | None]
+    ] = []
+
+    def normalize(path: Path) -> PreparedAudio:
+        prepared = normalize_media(path)
+        seen_prepared.append(prepared)
+        return prepared
+
+    def resolve_bundle(_directory: Path | None) -> ModelBundle:
+        context.counters.bundle_resolutions += 1
+        return context.bundle
+
+    def resolve_diarization(model: SpeakerModel, directory: Path | None) -> DiarizationAssets:
+        assert "--diarize" in context.extra_args
+        resolutions.append((model, directory))
+        if context.resolution_error is not None:
+            raise context.resolution_error
+        root = directory or context.cwd
+        return DiarizationAssets(root / "model.onnx", root / f"{model}.onnx", model)
+
+    def diarize(
+        audio: PreparedAudio,
+        assets: DiarizationAssets,
+        *,
+        num_speakers: int | None,
+        progress: diarization.DiarizationProgress | None = None,
+    ) -> tuple[SpeakerTurn, ...]:
+        assert "--diarize" in context.extra_args
+        inferences.append((audio.path, assets, num_speakers, progress))
+        if context.inference_error is not None:
+            raise context.inference_error
+        if context.silence:
+            return ()
+        return (SpeakerTurn(0.0, 0.5, 0), SpeakerTurn(0.5, 1.0, 1))
 
     def make_recognizer(model_bundle: ModelBundle) -> FakeRecognizer:
         context.counters.injected_recognizers += 1
@@ -179,10 +232,10 @@ def run_success(context: RunContext) -> RunResult:
         activity: ActivityCallback | None = None,
         speaker_turns: Sequence[SpeakerTurn] | None = None,
     ) -> Transcript:
-        del progress, activity, speaker_turns
+        del progress, activity
         assert recognizer.bundle == context.bundle
         assert vad.bundle == context.bundle
-        seen_prepared.append(prepared)
+        assert prepared is seen_prepared[0]
         assert prepared.path.suffix == ".wav"
         assert prepared.path != context.media
         header = wav_header(prepared.path)
@@ -190,13 +243,24 @@ def run_success(context: RunContext) -> RunResult:
         assert header[:3] == (SAMPLE_RATE, 1, 2)
         if context.silence:
             return Transcript(language="auto", duration=1.0, segments=())
+        if speaker_turns is not None:
+            return Transcript(
+                language="en",
+                duration=1.0,
+                segments=tuple(
+                    Segment(index, turn.start, turn.end, text, turn.speaker)
+                    for index, (turn, text) in enumerate(
+                        zip(speaker_turns, ("offline media", "contract"), strict=True)
+                    )
+                ),
+            )
         return Transcript(
             language="en",
             duration=1.0,
             segments=(Segment(id=0, start=0.0, end=1.0, text=TEXT),),
         )
 
-    argv = [str(context.media), "--model-dir", str(context.cwd)]
+    argv = [str(context.media), "--model-dir", str(context.cwd), *context.extra_args]
     if context.timestamps:
         argv.append("-ts")
     if context.case.outdir is not None:
@@ -206,13 +270,13 @@ def run_success(context: RunContext) -> RunResult:
     exit_code = cli.run(
         argv,
         _dependencies=RunnerDependencies(
-            normalize_media=normalize_media,
-            resolve_bundle=lambda _model_dir: context.bundle,
+            normalize_media=normalize,
+            resolve_bundle=resolve_bundle,
             make_recognizer=make_recognizer,
             make_vad=make_vad,
             transcribe=transcribe,
-            resolve_diarization=_unexpected_diarization,
-            diarize=_unexpected_diarization,
+            resolve_diarization=resolve_diarization,
+            diarize=diarize,
         ),
         _cwd=context.cwd,
     )
@@ -223,6 +287,8 @@ def run_success(context: RunContext) -> RunResult:
         txt_path=paths.txt_path if paths.txt_path.exists() else None,
         prepared_path=prepared.path if prepared else None,
         prepared_header=seen_header[0] if seen_header else None,
+        resolutions=tuple(resolutions),
+        inferences=tuple(inferences),
     )
 
 

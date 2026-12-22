@@ -4,6 +4,7 @@ import json
 import shutil
 import subprocess
 from collections.abc import Iterator, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Final, TypedDict
 
@@ -24,7 +25,8 @@ from .cli_contract_support import (
     run_success,
     staging_files,
 )
-from sttx.model import ModelBundle
+from sttx.diarization import DiarizationError
+from sttx.model import DiarizationAssets, ModelBundle, ModelEnvironmentError, SpeakerModel
 
 FFMPEG_TIMEOUT: Final = 10.0
 
@@ -40,16 +42,152 @@ class TranscriptPayload(TypedDict):
 @pytest.fixture(autouse=True)
 def guarded_runtime(monkeypatch: pytest.MonkeyPatch) -> Iterator[GuardCounters]:
     counters = GuardCounters()
-    install_runtime_guards(monkeypatch, counters)
-    yield counters
+    with monkeypatch.context() as guards:
+        install_runtime_guards(guards, counters)
+        yield counters
     assert counters.socket_attempts == 0
     assert counters.real_recognizers == 0
     assert counters.real_vads == 0
+    assert counters.real_diarizers == 0
 
 
 @pytest.fixture
 def bundle(tmp_path: Path) -> ModelBundle:
     return bundle_from_tmp(tmp_path)
+
+
+@pytest.fixture
+def speaker_context(tmp_path: Path, bundle: ModelBundle, guarded_runtime: GuardCounters) -> RunContext:
+    case = FormatCase(".wav", None, None, Path("transcriptions/clip.json"), Path("transcriptions/clip.txt"))
+    return RunContext(
+        generate_media(tmp_path, case), case, tmp_path, bundle, guarded_runtime, False,
+        extra_args=("--diarize", "--diarization-model-dir", str(tmp_path / "speakers")),
+    )
+
+
+@pytest.mark.parametrize(
+    ("options", "model"),
+    [((), "titanet-small"), (("--speaker-model", "eres2net-base"), "eres2net-base")],
+)
+def test_diarize_selects_speaker_model_and_timestamps_only_change_txt(
+    speaker_context: RunContext,
+    capsys: pytest.CaptureFixture[str],
+    options: tuple[str, ...],
+    model: SpeakerModel,
+) -> None:
+    # Given: the default or explicitly selected model in a separate local directory.
+    root = speaker_context.cwd / "speakers"
+    assets = DiarizationAssets(root / "model.onnx", root / f"{model}.onnx", model)
+    args = (*speaker_context.extra_args, *options)
+    plain_json = None
+    for timestamps, expected_txt in (
+        (False, b"SPEAKER_00: offline media\nSPEAKER_01: contract"),
+        (True, b"[00:00:00.000 --> 00:00:00.500] SPEAKER_00: offline media\n"
+               + b"[00:00:00.500 --> 00:00:01.000] SPEAKER_01: contract"),
+    ):
+        # When: separate destinations prevent a stale JSON file from passing the comparison.
+        folder = Path("timed" if timestamps else "plain")
+        case = FormatCase(".wav", folder, None, folder / "clip.json", folder / "clip.txt")
+        paths = expected_paths(speaker_context.cwd, case)
+        result = run_success(replace(speaker_context, case=case, timestamps=timestamps, extra_args=args))
+        captured = capsys.readouterr()
+
+        # Then: the selected assets and normalized WAV reach inference, and turns reach output.
+        assert result.exit_code == 0
+        assert captured.out == f"{paths.json_path}\n{paths.txt_path}\n"
+        assert captured.err == ""
+        assert result.prepared_path is not None and not result.prepared_path.exists()
+        assert result.resolutions == ((model, root),)
+        assert result.inferences == ((result.prepared_path, assets, None, None),)
+        assert read_payload(paths.json_path) == {
+            **expected_payload(TEXT),
+            "segments": [
+                {"id": 0, "start": 0.0, "end": 0.5, "text": "offline media", "speaker": "SPEAKER_00"},
+                {"id": 1, "start": 0.5, "end": 1.0, "text": "contract", "speaker": "SPEAKER_01"},
+            ],
+        }
+        assert paths.txt_path.read_bytes() == expected_txt
+        assert staging_files(paths.json_path.parent) == []
+        if timestamps:
+            assert paths.json_path.read_bytes() == plain_json
+        else:
+            plain_json = paths.json_path.read_bytes()
+
+
+def test_without_diarize_preserves_bytes_and_skips_speaker_work(
+    speaker_context: RunContext, capsys: pytest.CaptureFixture[str],
+) -> None:
+    paths = expected_paths(speaker_context.cwd, speaker_context.case)
+    result = run_success(replace(speaker_context, extra_args=()))
+    captured = capsys.readouterr()
+    assert result.exit_code == 0
+    assert captured.out == f"{paths.json_path}\n{paths.txt_path}\n"
+    assert captured.err == ""
+    assert result.resolutions == result.inferences == ()
+    assert paths.json_path.read_bytes() == (json.dumps(expected_payload(TEXT), indent=2) + "\n").encode()
+    assert paths.txt_path.read_bytes() == b"offline media contract"
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (("--diarize", "--speaker-model", "bad"), "argument --speaker-model: invalid choice"),
+        (("--speaker-model", "eres2net-base"), "--speaker-model requires --diarize"),
+        (("--num-speakers", "2"), "--num-speakers requires --diarize"),
+        (("--diarization-model-dir", "."), "--diarization-model-dir requires --diarize"),
+        (("--diarize", "--num-speakers", "0"), "--num-speakers must be at least 1"),
+        (("--diarize",), "--model-dir with --diarize requires --diarization-model-dir"),
+    ],
+)
+def test_invalid_diarization_usage_stops_before_normalization(
+    speaker_context: RunContext, capsys: pytest.CaptureFixture[str],
+    args: tuple[str, ...], message: str,
+) -> None:
+    result = run_success(replace(speaker_context, extra_args=args))
+    captured = capsys.readouterr()
+    assert result.exit_code == 2
+    assert captured.out == ""
+    assert captured.err.startswith("usage: sttx ")
+    assert message in captured.err and "error:" in captured.err
+    assert "Traceback" not in captured.err
+    assert result.prepared_path is None
+    assert speaker_context.counters.bundle_resolutions == 0
+    assert result.resolutions == result.inferences == ()
+    assert not (speaker_context.cwd / "transcriptions").exists()
+
+
+@pytest.mark.parametrize(
+    ("resolution", "inference", "code"),
+    [
+        (ModelEnvironmentError(Path("model.onnx"), "missing"), None, 1),
+        (None, DiarizationError("corrupt embedding"), 2),
+    ],
+)
+def test_diarization_failure_removes_wav_without_writing_outputs(
+    speaker_context: RunContext, capsys: pytest.CaptureFixture[str],
+    resolution: ModelEnvironmentError | None, inference: DiarizationError | None, code: int,
+) -> None:
+    result = run_success(replace(speaker_context, resolution_error=resolution, inference_error=inference))
+    captured = capsys.readouterr()
+    assert result.exit_code == code
+    assert captured.out == ""
+    assert captured.err == f"error: {resolution or inference}\n"
+    assert result.prepared_path is not None and not result.prepared_path.exists()
+    assert list((speaker_context.cwd / "transcriptions").iterdir()) == []
+
+
+def test_diarize_silence_writes_empty_outputs_with_only_no_speech_warning(
+    speaker_context: RunContext, capsys: pytest.CaptureFixture[str],
+) -> None:
+    paths = expected_paths(speaker_context.cwd, speaker_context.case)
+    result = run_success(replace(speaker_context, silence=True))
+    captured = capsys.readouterr()
+    assert result.exit_code == 0
+    assert captured.out == f"{paths.json_path}\n{paths.txt_path}\n"
+    assert captured.err == "warning: no speech detected\n"
+    assert len(result.inferences) == 1
+    assert read_payload(paths.json_path) == expected_payload("")
+    assert paths.txt_path.read_bytes() == b""
 
 
 def test_formats_names_overwrite_schema_streams_and_cleanup(
