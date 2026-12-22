@@ -8,6 +8,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -186,8 +187,12 @@ def copy_bundle(bundle: BundlePaths, destination: Path) -> dict[str, JsonValue]:
         "tokens.txt": bundle.tokens,
         "silero_vad.onnx": bundle.silero,
     }
-    for name, source in copied.items():
-        shutil.copy2(source, destination / name)
+    # Hub snapshots can be read-only, including the copy left by an earlier run.
+    with tempfile.TemporaryDirectory(dir=destination) as staging:
+        for name, source in copied.items():
+            staged = Path(staging) / name
+            _ = shutil.copy2(source, staged)
+            os.replace(staged, destination / name)
     return {name: asset_identity(destination / name) for name in copied}
 
 

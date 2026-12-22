@@ -1,3 +1,4 @@
+# noqa: SIZE_OK because the signal probes share the fingerprint-bound CLI driver and barriers
 from __future__ import annotations
 
 import os
@@ -9,6 +10,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -18,7 +20,7 @@ from typing import Final
 from urllib.parse import urlsplit
 
 from .real_pipeline_artifacts import JsonValue, root_manifest
-from .real_pipeline_runner import CacheEnv, sanitized_env
+from .real_pipeline_runner import CacheEnv, assert_session_stopped, sanitized_env, seeded_env
 from .real_pipeline_signal_process import (
     SIGNAL_TIMEOUT_SECONDS,
     FifoBarrier,
@@ -29,12 +31,7 @@ from .real_pipeline_signal_process import (
     wait_for_connect,
     wait_for_hf_partial,
 )
-from sttx.model import (
-    PARAKEET_FILENAMES,
-    PARAKEET_REPO_ID,
-    PARAKEET_REVISION,
-    SILERO_URL,
-)
+from sttx.model import SILERO_URL
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,7 +164,8 @@ def prove_signal_barriers(
     bundle_dir: Path,
     media: Path,
     evidence: dict[str, JsonValue],
-) -> None:
+    diarization_root: Path,
+) -> float:
     before = root_manifest(cold.root)
     # Measured once, unsignalled: how long the native decode call really takes on
     # this media and machine. The signalled probes compare against it, which is
@@ -182,6 +180,9 @@ def prove_signal_barriers(
         probes.append(
             _probe_native_decode(tmp_path, cold, bundle_dir, media, signum, control_native_us)
         )
+    started = time.monotonic()
+    probes.extend(_diarization_probes(diarization_root, bundle_dir, media))
+    elapsed = time.monotonic() - started
     after = root_manifest(cold.root)
     assert before == after
     for probe in probes:
@@ -193,6 +194,112 @@ def prove_signal_barriers(
         "cold_root_manifest_identical_after_signal_qa": True,
         "probes": [probe.to_json() for probe in probes],
     }
+    return elapsed
+
+
+def _diarization_probes(root: Path, bundle: Path, media: Path) -> list[SignalProbe]:
+    flat = root / "titanet-small" / "flat"
+    args = [str(media), "--diarize"]
+    native_args = [*args, "--model-dir", str(bundle), "--diarization-model-dir", str(flat)]
+    control = _diarization_probe(
+        sanitized_env(root / "control"), native_args, None, None,
+    )
+    assert isinstance(control, tuple)
+    probes: list[SignalProbe] = []
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        staging = _diarization_probe(
+            seeded_env(root / f"assets-{signum.name}", bundle), args, signum, None,
+        )
+        worker = _diarization_probe(
+            sanitized_env(root / f"worker-{signum.name}"), native_args, signum, control,
+        )
+        assert isinstance(staging, SignalProbe) and isinstance(worker, SignalProbe)
+        probes.extend((staging, worker))
+    return probes
+
+
+def _diarization_probe(
+    env: CacheEnv, args: list[str], signum: signal.Signals | None, control: tuple[int, int] | None,
+) -> SignalProbe | tuple[int, int]:
+    root = env.root
+    out = root / "out"
+    spent = root / "returned"
+    staging = signum is not None and control is None
+    phase = "diarize_assets" if staging else "diarize"
+    dependency = (
+        "resolve_diarization=partial(resolve_diarization_assets_cancellable, _worker=staging_worker)"
+        if staging else "diarize=partial(diarize, _worker=stamping_worker)"
+    )
+    code = (
+        "from dataclasses import replace\n"
+        "from functools import partial\n"
+        "from sttx.cli import _PRODUCTION_DEPENDENCIES, run\n"
+        "from sttx.diarization import diarize\n"
+        "from sttx.model import resolve_diarization_assets_cancellable\n"
+        "from tests.integration.real_pipeline_diarization import staging_worker, stamping_worker\n"
+        f"deps=replace(_PRODUCTION_DEPENDENCIES, {dependency})\n"
+        f"raise SystemExit(run({[*args, '-d', str(out)]!r}, _dependencies=deps))\n"
+    )
+    env.values.update(STTX_PROBE_ROOT=str(root), TMPDIR=str(root))
+    with FifoBarrier.open(root / "ready.fifo", phase) as ready:
+        process = subprocess.Popen(
+            [sys.executable, "-c", code], env=env.subprocess_env(offline=True),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+        )
+        try:
+            pid, record = ready.wait(process).split("\t")
+            worker = Path("/proc") / pid
+            assert worker.is_dir()
+            if signum is None:
+                _, stderr = process.communicate(timeout=CONTROL_TIMEOUT_SECONDS)
+                assert process.returncode == 0, stderr
+                entry, returned = _native_interval(spent)
+                assert entry == int(record) < returned and not worker.exists()
+                return entry, returned
+            barrier: dict[str, JsonValue] = {"worker_pid": int(pid)}
+            cache = Path(env.values["HOME"]) / ".cache" / "sttx" / "diarization"
+            if staging:
+                path = Path(record)
+                assert path.parent == cache and path.suffix == ".tmp"
+                size = path.stat().st_size
+                assert size > 0
+                barrier.update(staged_path=record, staged_size=size)
+            else:
+                assert control is not None
+                barrier.update(
+                    native_entry_us=int(record), control_entry_us=control[0],
+                    control_return_us=control[1],
+                )
+            # Signal only the parent. Group delivery would kill the worker for it.
+            process.send_signal(signum)
+            sent = time.monotonic_ns() // 1000
+            stdout, stderr = process.communicate(timeout=SIGNAL_TIMEOUT_SECONDS)
+            exited = time.monotonic_ns() // 1000
+            assert process.returncode == 128 + signum and not stdout, (stdout, stderr)
+            assert exited - sent < 5_000_000
+            assert not worker.exists()
+            assert_session_stopped(process.pid)
+            assert not list(out.glob("*")) and not list(root.glob("*.wav"))
+            residue = [str(path) for path in root.rglob("*.tmp")]
+            assert not residue
+            barrier.update(
+                signal_sent_us=sent, exit_us=exited, worker_gone=True,
+                output_finals_exist=False, temporary_wav_removed=True,
+            )
+            if staging:
+                assert not list(cache.iterdir())
+                barrier["cache_empty"] = True
+            else:
+                assert int(record) < sent and not spent.exists()
+                barrier["native_return_recorded"] = False
+            return SignalProbe(
+                phase, signum.name, root, process.returncode, barrier, stdout, stderr,
+                residue, process.poll() is None,
+            )
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                _ = process.communicate(timeout=5)
 
 
 def _probe_hf(
@@ -297,16 +404,7 @@ def _probe_cancellable_acquisition(
     signum: signal.Signals,
 ) -> SignalProbe:
     root = tmp_path / f"cancellable-acquisition-{signum.name}"
-    env = sanitized_env(root)
-    snapshot = (
-        Path(env.values["HF_HUB_CACHE"])
-        / f"models--{PARAKEET_REPO_ID.replace('/', '--')}"
-        / "snapshots"
-        / PARAKEET_REVISION
-    )
-    snapshot.mkdir(parents=True)
-    for name in PARAKEET_FILENAMES:
-        _ = shutil.copy2(bundle_dir / name, snapshot / name)
+    env = seeded_env(root, bundle_dir, silero=False)
 
     with _connect_proxy(f"{urlsplit(SILERO_URL).netloc}:443") as proxy:
         process = start_cancellable_acquisition(env, proxy.url)

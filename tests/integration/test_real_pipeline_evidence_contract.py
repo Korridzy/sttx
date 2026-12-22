@@ -9,14 +9,32 @@ from pathlib import Path
 from collections.abc import Mapping
 
 import pytest
+from sttx import backend_contract as pins
 
-from .real_pipeline_artifacts import JsonValue, json_mapping
-from .real_pipeline_diarization import fetch_pinned
+from .real_pipeline_artifacts import JsonValue, copy_bundle, json_mapping
+from .real_pipeline_diarization import EXPECTED_FIXTURE_PATTERN, checked_warning_request, fetch_pinned
 from .real_pipeline_evidence_contract import (
     EvidenceContractError,
     assert_todo10_contract,
 )
 from .real_pipeline_signal_process import FifoBarrier
+
+
+def test_flat_bundle_replaces_read_only_files_on_rerun(tmp_path: Path) -> None:
+    from sttx.model import resolve_bundle
+    from ..model_helpers import ALL_NAMES, write_files
+
+    source = tmp_path / "source"
+    destination = tmp_path / "flat"
+    write_files(source, ALL_NAMES)
+    write_files(destination, ALL_NAMES, prefix=b"old-")
+    encoder = destination / "encoder.int8.onnx"
+    encoder.chmod(0o444)
+    with encoder.open("rb") as previous:
+        _ = copy_bundle(resolve_bundle(source), destination)
+        assert previous.read() == b"old-encoder.int8.onnx"
+    assert encoder.read_bytes() == b"asset-encoder.int8.onnx"
+    assert set(destination.iterdir()) == {destination / name for name in ALL_NAMES}
 
 
 def test_fetch_pinned_rejects_wrong_digest_without_publishing(tmp_path: Path) -> None:
@@ -427,6 +445,120 @@ def test_cleanup_probe_inside_pytest_must_be_marked_non_final(tmp_path: Path) ->
         assert_todo10_contract(evidence)
 
 
+@pytest.mark.parametrize(("fault", "reason"), [
+    ("missing configuration", "configurations"),
+    ("wrong hash", "embedding.sha256"),
+    ("wrong pattern", "speaker_pattern"),
+    ("missing phase", "missing signal probes"),
+])
+def test_rejects_incomplete_diarization_evidence(tmp_path: Path, fault: str, reason: str) -> None:
+    evidence = _valid_evidence(tmp_path)
+    diar = evidence["diarization"]
+    assert isinstance(diar, dict)
+    configs = diar["configurations"]
+    assert isinstance(configs, dict)
+    config = configs["eres2net-base"]
+    assert isinstance(config, dict)
+    match fault:
+        case "missing configuration":
+            del configs["eres2net-base"]
+        case "wrong hash":
+            assets = config["assets"]
+            assert isinstance(assets, dict)
+            embedding = assets["embedding"]
+            assert isinstance(embedding, dict)
+            embedding["sha256"] = pins.DIARIZATION_EMBEDDINGS["titanet-small"]["sha256"]
+        case "wrong pattern":
+            config["speaker_pattern"] = ["SPEAKER_00", "SPEAKER_01"]
+        case "missing phase":
+            signals = evidence["signals"]
+            assert isinstance(signals, dict)
+            probes = signals["probes"]
+            assert isinstance(probes, list)
+            probes.remove(_first_probe(evidence, "diarize", "SIGTERM"))
+        case _:
+            raise AssertionError(fault)
+    with pytest.raises(EvidenceContractError, match=reason):
+        assert_todo10_contract(evidence)
+
+
+@pytest.mark.parametrize("field", ["full_counts", "clip_warning_requests", "clip_counts"])
+@pytest.mark.parametrize("invalid", [True, 1.0])
+def test_rejects_noninteger_speaker_evidence(tmp_path: Path, field: str, invalid: bool | float) -> None:
+    evidence = _valid_evidence(tmp_path)
+    diar = evidence["diarization"]
+    assert isinstance(diar, dict)
+    if field == "clip_counts":
+        diar.update(
+            clip_counts=[1, 1], clip_warning_requests=[3],
+            text_warning="warning: requested 3 speakers but diarization found 1",
+        )
+    assert_todo10_contract(evidence)
+    values = diar[field]
+    assert isinstance(values, list)
+    values[1 if field == "clip_counts" else 0] = invalid
+    document = json_mapping(json.loads(json.dumps(evidence)), "evidence")
+    with pytest.raises(EvidenceContractError, match=field):
+        assert_todo10_contract(document)
+
+
+@pytest.mark.parametrize(("requested", "found"), [(1, 2), (3, 1)])
+@pytest.mark.parametrize("invalid", [True, 1.0])
+def test_rejects_noninteger_live_warning(requested: int, found: int, invalid: bool | float) -> None:
+    warning: dict[str, JsonValue] = {
+        "warning": "speaker_count_mismatch",
+        "requested_speakers": requested,
+        "found_speakers": found,
+    }
+    assert checked_warning_request(warning, requested, found) == requested
+    warning["requested_speakers" if requested == 1 else "found_speakers"] = invalid
+    with pytest.raises(AssertionError):
+        _ = checked_warning_request(warning, requested, found)
+
+
+def _valid_diarization(tmp_path: Path) -> dict[str, JsonValue]:
+    resources = {"audio_seconds": 54.0, "wall_seconds": 8.0, "cpu_seconds": 7.0, "peak_rss_kb": 1234}
+    configs: dict[str, JsonValue] = {}
+    for model in pins.SPEAKER_MODELS:
+        other = "eres2net-base" if model == "titanet-small" else "titanet-small"
+        home = tmp_path / model / "home"
+        assets: dict[str, JsonValue] = {}
+        for key, pin in (
+            ("segmentation", pins.DIARIZATION_SEGMENTATION),
+            ("embedding", pins.DIARIZATION_EMBEDDINGS[model]),
+        ):
+            path = str(home / ".cache" / "sttx" / "diarization" / pin["filename"])
+            assets[key] = {"path": path, "resolved_path": path, "size": 64, "sha256": pin["sha256"]}
+        configs[model] = {
+            "env": {"values": {"HOME": str(home)}}, "assets": assets,
+            "speaker_pattern": list(EXPECTED_FIXTURE_PATTERN), "word_conservation": True,
+            "txt_labels": True, "timestamp_json_identical": True, "cold_anonymous": True,
+            "segmentation_reused": True, "first_embedding_retained": True, "switched_to": other,
+            "warm_offline_identical": True, "explicit_offline_identical": True,
+            "resources": {
+                **resources, "wall_seconds": 10.0, "cpu_seconds": 9.0,
+                "wall_delta_seconds": 2.0, "cpu_delta_seconds": 2.0,
+            },
+        }
+    fixture = str(tmp_path / "fixture.wav")
+    return {
+        "wall_seconds": 100.0, "configurations": configs,
+        "fixture": {
+            "url": pins.DIARIZATION_FIXTURE_URL, "sha256": pins.DIARIZATION_FIXTURE_SHA256,
+            "path": fixture, "resolved_path": fixture, "size": 64,
+        },
+        "plain_resources": resources, "rss_scope": "largest process, not a sum",
+        "plain_cache_absent": True, "plain_speaker_absent": True, "invalid_assets_clean": True,
+        "failure_exits": {
+            "missing_embedding": 1, "missing_directory": 2, "text_embedding": 2,
+            "wrong_segmentation": 2,
+        },
+        "silence_auto_and_requested": True, "full_counts": [1, 2], "clip_counts": [2, 2],
+        "clip_warning_requests": [1, 3],
+        "text_warning": "warning: requested 1 speakers but diarization found 2",
+    }
+
+
 def _valid_evidence(tmp_path: Path) -> dict[str, JsonValue]:
     repo_id = "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"
     commit = "commit"
@@ -455,15 +587,21 @@ def _valid_evidence(tmp_path: Path) -> dict[str, JsonValue]:
     }
     warm_assets = {name: dict(identity) for name, identity in assets.items()}
     probes: list[JsonValue] = []
-    for phase in ("hf", "silero", "cancellable_acquisition", "native_decode"):
+    for phase in ("hf", "silero", "cancellable_acquisition", "native_decode", "diarize_assets", "diarize"):
         for signum in ("SIGINT", "SIGTERM"):
             probes.append({
                 "phase": phase,
                 "signum": signum,
                 "barrier": _barrier(tmp_path, phase),
                 "staging": [],
+                "root": str(tmp_path),
+                "stdout": "",
+                "live_after": False,
+                "returncode": 130 if signum == "SIGINT" else 143,
             })
     return {
+        "wall_seconds": 300.0,
+        "diarization": _valid_diarization(tmp_path),
         "cold_env": {"values": {"HF_HUB_CACHE": str(hf_hub)}},
         "model": {
             "repo_id": repo_id,
@@ -484,6 +622,7 @@ def _valid_evidence(tmp_path: Path) -> dict[str, JsonValue]:
         "cold_warm_identity_match": True,
         "signals": {"probes": probes},
         "cleanup": {
+            "diarization_root_removed": True,
             "live_process_probe": {
                 "phase": "in_pytest_non_final",
                 "requires_post_pytest_refresh": True,
@@ -495,6 +634,20 @@ def _valid_evidence(tmp_path: Path) -> dict[str, JsonValue]:
 
 def _barrier(tmp_path: Path, phase: str) -> dict[str, JsonValue]:
     match phase:
+        case "diarize_assets" | "diarize":
+            barrier: dict[str, JsonValue] = {
+                "worker_pid": 123, "worker_gone": True, "signal_sent_us": 200,
+                "exit_us": 500, "output_finals_exist": False, "temporary_wav_removed": True,
+            }
+            if phase == "diarize_assets":
+                path = tmp_path / "home/.cache/sttx/diarization/.model.onnx.token.tmp"
+                barrier.update(staged_path=str(path), staged_size=4096, cache_empty=True)
+            else:
+                barrier.update(
+                    native_entry_us=100, native_return_recorded=False,
+                    control_entry_us=10, control_return_us=90,
+                )
+            return barrier
         case "hf":
             partial = tmp_path / "cold" / "hf" / "hub" / "blobs" / "encoder.incomplete"
             return {

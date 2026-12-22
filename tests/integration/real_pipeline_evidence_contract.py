@@ -1,10 +1,15 @@
+# noqa: SIZE_OK because all acceptance checks validate one fingerprint-bound evidence document
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from sttx import backend_contract as pins
+
 from .real_pipeline_artifacts import JsonValue
+from .real_pipeline_diarization import EXPECTED_FIXTURE_PATTERN
 
 HF_ASSETS = ("encoder", "decoder", "joiner", "tokens")
 RUNTIME_ASSETS = (*HF_ASSETS, "silero")
@@ -37,6 +42,113 @@ def assert_todo10_contract(evidence: Mapping[str, JsonValue]) -> None:
         _text(model, "silero_official_url"),
     )
     _assert_cleanup(_mapping(evidence, "cleanup"))
+    _assert_diarization(evidence)
+
+
+def _seconds(source: Mapping[str, JsonValue], key: str) -> float:
+    value = source.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise EvidenceContractError(f"invalid {key}")
+    return value
+
+
+def _resources(source: Mapping[str, JsonValue]) -> tuple[float, float, float]:
+    audio = _seconds(source, "audio_seconds")
+    wall = _seconds(source, "wall_seconds")
+    cpu = _seconds(source, "cpu_seconds")
+    if audio <= 10 or min(wall, cpu, _number(source, "peak_rss_kb")) <= 0:
+        raise EvidenceContractError("invalid resource measurement")
+    return audio, wall, cpu
+
+
+def _require_true(source: Mapping[str, JsonValue], *keys: str) -> None:
+    for key in keys:
+        if source.get(key) is not True:
+            raise EvidenceContractError(f"{key} is not true")
+
+
+def _speaker_integers(source: Mapping[str, JsonValue], key: str) -> list[int]:
+    values: list[int] = []
+    for value in _sequence(source, key):
+        if type(value) is not int:
+            raise EvidenceContractError(f"{key} contains a non-integer")
+        values.append(value)
+    return values
+
+
+def _assert_diarization(evidence: Mapping[str, JsonValue]) -> None:
+    diar = _mapping(evidence, "diarization")
+    if not 0 < _seconds(diar, "wall_seconds") <= _seconds(evidence, "wall_seconds"):
+        raise EvidenceContractError("invalid diarization wall_seconds")
+    _require_true(_mapping(evidence, "cleanup"), "diarization_root_removed")
+    fixture = _mapping(diar, "fixture")
+    root = Path(_text(fixture, "path")).parent
+    if (
+        _text(fixture, "sha256") != pins.DIARIZATION_FIXTURE_SHA256
+        or _text(fixture, "url") != pins.DIARIZATION_FIXTURE_URL
+        or _number(fixture, "size") <= 0 or _text(fixture, "resolved_path") != fixture["path"]
+    ):
+        raise EvidenceContractError("wrong diarization fixture")
+    configs = _mapping(diar, "configurations")
+    if set(configs) != set(pins.SPEAKER_MODELS):
+        raise EvidenceContractError("incomplete diarization configurations")
+    if _text(diar, "rss_scope") != "largest process, not a sum":
+        raise EvidenceContractError("wrong RSS scope")
+    audio, wall, cpu = _resources(_mapping(diar, "plain_resources"))
+    for model in pins.SPEAKER_MODELS:
+        config = _mapping(configs, model)
+        env = _mapping(_mapping(config, "env"), "values")
+        home = Path(_text(env, "HOME"))
+        if home != root / model / "home" or {"HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"}.intersection(env):
+            raise EvidenceContractError("invalid isolated diarization HOME")
+        assets = _mapping(config, "assets")
+        for name, pin in (
+            ("segmentation", pins.DIARIZATION_SEGMENTATION),
+            ("embedding", pins.DIARIZATION_EMBEDDINGS[model]),
+        ):
+            asset = _mapping(assets, name)
+            expected = home / ".cache/sttx/diarization" / pin["filename"]
+            if _text(asset, "sha256") != pin["sha256"]:
+                raise EvidenceContractError(f"wrong {model} {name}.sha256")
+            if _number(asset, "size") <= 0 or any(
+                Path(_text(asset, key)) != expected for key in ("path", "resolved_path")
+            ):
+                raise EvidenceContractError(f"invalid {model} {name} identity")
+        if tuple(_sequence(config, "speaker_pattern")) != EXPECTED_FIXTURE_PATTERN:
+            raise EvidenceContractError(f"wrong {model} speaker_pattern")
+        _require_true(
+            config, "word_conservation", "txt_labels", "timestamp_json_identical",
+            "cold_anonymous", "segmentation_reused", "first_embedding_retained",
+            "warm_offline_identical", "explicit_offline_identical",
+        )
+        if _text(config, "switched_to") not in set(configs) - {model}:
+            raise EvidenceContractError("invalid model switch")
+        usage = _mapping(config, "resources")
+        duration, elapsed, compute = _resources(usage)
+        if (
+            duration != audio or _seconds(usage, "wall_delta_seconds") != elapsed - wall
+            or _seconds(usage, "cpu_delta_seconds") != compute - cpu
+        ):
+            raise EvidenceContractError("inconsistent resource comparison")
+    _require_true(
+        diar, "plain_cache_absent", "plain_speaker_absent", "invalid_assets_clean",
+        "silence_auto_and_requested",
+    )
+    exits = _mapping(diar, "failure_exits")
+    for case in ("missing_embedding", "missing_directory", "text_embedding", "wrong_segmentation"):
+        if _number(exits, case) != (1 if case == "missing_embedding" else 2):
+            raise EvidenceContractError(f"wrong {case} exit")
+    clip = _speaker_integers(diar, "clip_counts")
+    if len(clip) != 2 or clip[0] <= 0 or clip[0] != clip[1]:
+        raise EvidenceContractError("inconsistent clip counts")
+    requests = [n for n in (1, 3) if n != clip[0]]
+    if (
+        _speaker_integers(diar, "full_counts") != [1, 2]
+        or _speaker_integers(diar, "clip_warning_requests") != requests
+        or _text(diar, "text_warning") !=
+        f"warning: requested {requests[0]} speakers but diarization found {clip[0]}"
+    ):
+        raise EvidenceContractError("invalid speaker count evidence")
 
 
 def _assert_qa_wav(qa_wav: Mapping[str, JsonValue], commit: str, repo_id: str) -> None:
@@ -84,6 +196,10 @@ def _assert_signal_barriers(
         ("cancellable_acquisition", "SIGTERM"),
         ("native_decode", "SIGINT"),
         ("native_decode", "SIGTERM"),
+        ("diarize_assets", "SIGINT"),
+        ("diarize_assets", "SIGTERM"),
+        ("diarize", "SIGINT"),
+        ("diarize", "SIGTERM"),
     }
     seen: set[tuple[str, str]] = set()
     for item in probes:
@@ -105,11 +221,43 @@ def _assert_signal_barriers(
                     )
             case "native_decode":
                 _assert_native_decode_barrier(barrier)
+            case "diarize_assets" | "diarize":
+                _assert_diarization_barrier(probe, barrier)
             case _:
                 raise EvidenceContractError(f"unknown signal phase: {phase}")
     missing = sorted(expected - seen)
     if missing:
         raise EvidenceContractError(f"missing signal probes: {missing}")
+
+
+def _assert_diarization_barrier(
+    probe: Mapping[str, JsonValue], barrier: Mapping[str, JsonValue],
+) -> None:
+    sent = _number(barrier, "signal_sent_us")
+    code = {"SIGINT": 130, "SIGTERM": 143}.get(_text(probe, "signum"))
+    if (
+        _number(probe, "returncode") != code or probe.get("stdout") != ""
+        or probe.get("live_after") is not False or _sequence(probe, "staging")
+        or _number(barrier, "worker_pid") <= 0 or barrier.get("worker_gone") is not True
+        or barrier.get("output_finals_exist") is not False
+        or barrier.get("temporary_wav_removed") is not True
+        or not 0 < _number(barrier, "exit_us") - sent < 5_000_000
+    ):
+        raise EvidenceContractError("incomplete diarization cancellation")
+    if probe["phase"] == "diarize_assets":
+        cache = Path(_text(probe, "root")) / "home/.cache/sttx/diarization"
+        path = Path(_text(barrier, "staged_path"))
+        if (
+            path.parent != cache or not path.match(".model.onnx.*.tmp")
+            or _number(barrier, "staged_size") <= 0 or barrier.get("cache_empty") is not True
+        ):
+            raise EvidenceContractError("invalid diarization staging barrier")
+    elif (
+        not 0 < _number(barrier, "native_entry_us") < sent
+        or not 0 < _number(barrier, "control_entry_us") < _number(barrier, "control_return_us")
+        or barrier.get("native_return_recorded") is not False or "native_return_us" in barrier
+    ):
+        raise EvidenceContractError("invalid diarization native interruption")
 
 
 def _assert_hf_barrier(barrier: Mapping[str, JsonValue]) -> None:

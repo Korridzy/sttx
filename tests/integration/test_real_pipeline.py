@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import shutil
 import sys
+import tempfile
+import time
 import wave
 from collections.abc import Mapping
 from dataclasses import asdict
@@ -42,6 +44,7 @@ from .real_pipeline_media import (
     read_transcript,
 )
 from .real_pipeline_evidence_contract import assert_todo10_contract
+from .real_pipeline_diarization import prove_diarization
 from .real_pipeline_observability import write_vad_positive_continuous_wav
 from .real_pipeline_runner import STTX_BIN, CacheEnv, run_sttx, sanitized_env
 from .real_pipeline_signals import prove_signal_barriers
@@ -67,6 +70,7 @@ def test_real_pinned_pipeline_gate(
         "adversarial_classes": _adversarial_skeleton(),
     }
     try:
+        started = time.monotonic()
         evidence["fingerprint"] = fingerprint(require_sources=True)
         _write_evidence(artifacts.identity, evidence)
         _ = artifacts.log.write_text("", encoding="utf-8")
@@ -76,7 +80,7 @@ def test_real_pinned_pipeline_gate(
         append_log(artifacts.log, "WORKING: Todo 10 real pipeline - cold acquisition")
         cold = sanitized_env(tmp_path / "cold")
         _apply_env(monkeypatch, cold.values)
-        _run_pipeline(cold, artifacts, evidence)
+        _run_pipeline(cold, artifacts, evidence, started)
     except BaseException as error:
         _finalize_failure(artifacts, evidence, error)
         raise
@@ -86,6 +90,7 @@ def _run_pipeline(
     cold: CacheEnv,
     artifacts: TaskArtifacts,
     evidence: dict[str, JsonValue],
+    started: float,
 ) -> None:
     tmp_path = cold.root.parent
     wav_cache = tmp_path / "qa-wav-cache"
@@ -163,7 +168,16 @@ def _run_pipeline(
         en_wav,
         tmp_path / "signal-continuous.wav",
     )
-    prove_signal_barriers(tmp_path, cold, bundle_dir, signal_media, evidence)
+    append_log(artifacts.log, "WORKING: diarization configurations")
+    with tempfile.TemporaryDirectory(dir=tmp_path) as scratch:
+        root = Path(scratch)
+        began = time.monotonic()
+        diarization = prove_diarization(root, bundle_dir)
+        elapsed = time.monotonic() - began
+        evidence["diarization"] = diarization
+        append_log(artifacts.log, "WORKING: signal barriers")
+        elapsed += prove_signal_barriers(tmp_path, cold, bundle_dir, signal_media, evidence, root)
+        diarization["wall_seconds"] = elapsed
 
     shutil.rmtree(wav_cache, ignore_errors=True)
     cleanup: dict[str, JsonValue] = {
@@ -171,6 +185,7 @@ def _run_pipeline(
         "qa_en_wav": str(en_wav),
         "qa_wav_cache_removed": not wav_cache.exists(),
         "qa_en_wav_deleted": not en_wav.exists(),
+        "diarization_root_removed": not root.exists(),
         "live_process_probe": {
             **pgrep_clean(),
             "phase": "in_pytest_non_final",
@@ -183,6 +198,7 @@ def _run_pipeline(
         },
     }
     evidence["cleanup"] = cleanup
+    evidence["wall_seconds"] = time.monotonic() - started
     assert_todo10_contract(evidence)
     evidence["gate"] = {"verdict": "pass", "assertion": "all"}
     _write_evidence(artifacts.cleanup, cleanup)
@@ -256,7 +272,9 @@ def _finalize_failure(
 
 
 def _apply_env(monkeypatch: pytest.MonkeyPatch, values: dict[str, str]) -> None:
-    for key in ("HUGGINGFACE_HUB_CACHE", "HUGGINGFACE_ASSETS_CACHE", "TRANSFORMERS_CACHE"):
+    from .real_pipeline_runner import ENV_UNSET
+
+    for key in ENV_UNSET:
         monkeypatch.delenv(key, raising=False)
     for key, value in values.items():
         monkeypatch.setenv(key, value)

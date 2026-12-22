@@ -27,6 +27,7 @@ from .real_pipeline_observability import (
 from .real_pipeline_runner import (
     STTX_BIN,
     CacheEnv,
+    CommandResult,
     poisoned_env,
     run_command,
     run_sttx,
@@ -44,6 +45,24 @@ REQUIRED_FILES = (
 )
 
 
+def traced_sttx(
+    media: Path, outdir: Path, env: CacheEnv, *, prefix: Path,
+    extra_args: tuple[str, ...] = (), poisoned: bool = False, expected: int = 0,
+) -> CommandResult:
+    command = trace_command(
+        prefix, (str(STTX_BIN), str(media), "-d", str(outdir), *extra_args),
+        network_only=not poisoned,
+    )
+    result = run_command(
+        command, env=env.subprocess_env(offline=not poisoned), cwd=Path.cwd(),
+        timeout=900.0 if poisoned else 1200.0,
+    )
+    assert result.returncode == expected, result.to_json()
+    assert any(prefix.parent.glob(f"{prefix.name}.*"))
+    _ = assert_clean_trace(prefix, tuple(map(Path, env.values.values())) if poisoned else ())
+    return result
+
+
 def prove_warm_offline(
     tmp_path: Path,
     artifact_root: Path,
@@ -53,10 +72,7 @@ def prove_warm_offline(
 ) -> None:
     prefix = artifact_root / "task-10-warm-network.trace"
     outdir = tmp_path / "warm-offline"
-    command = trace_command(prefix, (str(STTX_BIN), str(en_wav), "-d", str(outdir)), network_only=True)
-    result = run_command(command, env=cold.subprocess_env(offline=True), cwd=Path.cwd(), timeout=1200.0)
-    assert result.returncode == 0, result.to_json()
-    assert_clean_trace(prefix)
+    result = traced_sttx(en_wav, outdir, cold, prefix=prefix)
     check = read_transcript(*stdout_paths(result.stdout))
     assert check.text.strip()
     from sttx.model import PARAKEET_REPO_ID, resolve_bundle
@@ -101,14 +117,11 @@ def prove_model_dir_variants(
             shutil.copytree(bundle_dir, model_dir)
             (model_dir / case).unlink()
         prefix = artifact_root / f"task-10-model-dir-{case}-trace"
-        command = trace_command(
-            prefix,
-            (str(STTX_BIN), str(en_wav), "-d", str(tmp_path / f"model-{case}"), "--model-dir", str(model_dir)),
-            network_only=False,
+        result = traced_sttx(
+            en_wav, tmp_path / f"model-{case}", poisoned, prefix=prefix,
+            extra_args=("--model-dir", str(model_dir)), poisoned=True,
+            expected=0 if case == "complete" else 1,
         )
-        result = run_command(command, env=poisoned.subprocess_env(), cwd=Path.cwd(), timeout=900.0)
-        assert result.returncode == (0 if case == "complete" else 1), result.to_json()
-        assert_clean_trace(prefix, tuple(Path(value) for value in poisoned.values.values()))
         results[case] = result.to_json()
     evidence["commands"] = {
         **json_mapping(evidence["commands"], "commands"),
