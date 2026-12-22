@@ -16,15 +16,17 @@ network access. Follow the child guidance when changing either scope.
 | --- | --- | --- |
 | CLI parsing, orchestration, streams, exits, diagnostics | `test_cli.py` | `sttx.cli`; inject `RunnerDependencies` and output seams |
 | Audio conversion, failures, cleanup | `test_audio.py` | `sttx.audio` |
-| VAD, decoding, timing, segments | `test_asr.py` | `sttx.asr`; use local fake recognizer and VAD types |
+| VAD, decoding, timing, segments, speaker assignment | `test_asr.py` | `sttx.asr`; use local fake recognizer and VAD types |
+| Diarization protocol, validation, cancellation | `test_diarization.py` | `sttx.diarization`; use injected module-level fake workers |
 | Model resolution and cache rules | `test_model*.py` | `sttx.model`; use `model_helpers.py` |
-| Output names, serialization, atomic writes | `test_output.py` | `sttx.output`; use `fixtures/output_transcript.json` for the golden schema |
+| Output names, serialization, atomic writes | `test_output.py` | `sttx.output`; use both output fixtures for the plain and diarized schemas |
 | Wheel metadata and archive contents | `test_packaging.py` | `pyproject.toml` and the built wheel |
 | Tracked repository boundary | `test_repo_contract.py` | git-tracked paths only |
 
 `model_helpers.py` defines the exact model filenames, fake snapshot downloader,
-asset writer, and bundle-path helper shared by root model tests. Keep its values
-aligned with the production model contract rather than copying them into tests.
+asset writers, and bundle-path helper shared by root model tests. Diarization
+helpers take filenames from `sttx.backend_contract`. Keep these values aligned
+with the production model contract rather than copying them into tests.
 
 `conftest.py` registers integration evidence options and provides the optional
 `write_identity_json` fixture. That writer creates parent directories, writes
@@ -39,14 +41,17 @@ requested evidence path.
   scattered production globals, and assert stdout, stderr, exit code, and call
   order where they are part of the contract.
 - Keep model tests offline and deterministic with `model_helpers` fakes and
-  temporary files. Root tests must not construct real recognizers or VADs.
+  temporary files. Root tests must not construct real recognizers, VADs, or
+  diarizers. Fake worker processes exercise the real parent lifecycle.
 - Treat `test_packaging.py` as an exact contract for the pure wheel name, entry
   point, metadata, inventory, and excluded local or model artifacts.
 - Treat `test_repo_contract.py` as a tracked-path policy. Update its allow or
   deny lists only when the repository boundary deliberately changes.
-- Keep fixtures small, hand-authored, and canonical. The sole shared fixture is
-  `fixtures/output_transcript.json`, which fixes output JSON structure and UTF-8
-  content for serializer tests.
+- Keep fixtures small, hand-authored, and canonical.
+  `fixtures/output_transcript.json` fixes the non-diarized JSON structure and
+  UTF-8 content; `fixtures/output_transcript_diarized.json` fixes the optional
+  segment speaker key and recording-wide label reuse. Serializer tests also
+  pin plain and timestamped TXT prefixes and unchanged JSON across TXT modes.
 
 ## ANTI-PATTERNS
 

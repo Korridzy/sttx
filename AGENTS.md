@@ -9,6 +9,8 @@
 `sttx` is a Linux CPU transcription CLI. It normalizes one media file with
 `ffmpeg`, resolves Parakeet and Silero assets, transcribes through
 `sherpa-onnx`, then atomically writes JSON and plain-text transcripts.
+Optional diarization resolves pinned segmentation and speaker embedding files,
+runs a worker before transcription, and adds speaker labels to segments.
 
 ## STRUCTURE
 
@@ -29,8 +31,9 @@
 |------|----------|-------|
 | CLI parsing, orchestration, logging, exits | `src/sttx/cli.py` | Public entry is `sttx.cli:main`; `RunnerDependencies` is the test seam |
 | Media normalization and cleanup | `src/sttx/audio.py` | `ffmpeg` process group; 16 kHz mono signed 16-bit WAV |
-| Model cache/download/offline bundle | `src/sttx/model.py` | Parakeet snapshot plus independently cached Silero VAD |
-| VAD/decode/timing/segmentation | `src/sttx/asr.py` | Algorithmic core after normalized audio exists |
+| Model cache/download/offline bundle | `src/sttx/model.py` | Parakeet, Silero, and pinned diarization asset resolution |
+| Speaker diarization worker | `src/sttx/diarization.py` | Native inference, progress, turn validation, and worker cleanup |
+| VAD/decode/timing/segmentation | `src/sttx/asr.py` | Word-to-speaker assignment and sentence splitting |
 | Progress/debug event schema | `src/sttx/asr_events.py` | Closed activity-event union shared by ASR and CLI |
 | Output naming and atomic writes | `src/sttx/output.py` | Sole final JSON/TXT filesystem boundary |
 | Public behavior | `README.md`, `tests/e2e/` | Streams, exit codes, signals, silence, diagnostics |
@@ -45,13 +48,15 @@
 | `main` / `run` | functions | `src/sttx/cli.py` | 38 | Console entry, signal handlers, error policy |
 | `normalize_media` | function | `src/sttx/audio.py` | 22 | External `ffmpeg` boundary and temporary WAV lifecycle |
 | `resolve_bundle` | function | `src/sttx/model.py` | 12 | Explicit/cache/network model resolution |
+| `diarize` | function | `src/sttx/diarization.py` | CLI | Cancellable worker returning `SpeakerTurn` values |
 | `transcribe` | function | `src/sttx/asr.py` | 9 | VAD scan, decode, word timing, transcript assembly |
 | `write_outputs` | function | `src/sttx/output.py` | 12 | Atomic two-file output replacement |
 | `AsrActivity` | type union | `src/sttx/asr_events.py` | high fanout | Typed verbose/debug telemetry contract |
 
 Runtime flow: `main` → `run` → `_run_production` → `_run` → input/output
-validation → `normalize_media` → `resolve_bundle_cancellable` → recognizer/VAD
-construction → `transcribe` → `write_outputs`.
+validation → `normalize_media` → `resolve_bundle_cancellable` → optional
+`resolve_diarization_assets_cancellable` → recognizer/VAD construction →
+optional `diarize` stage → `transcribe(speaker_turns=...)` → `write_outputs`.
 
 ## CONVENTIONS
 
@@ -65,8 +70,13 @@ construction → `transcribe` → `write_outputs`.
 - Public exit codes are `0`, `1`, `2`, `130`, and `143`; preserve their meaning.
 - JSON diagnostic lines have stable `event` and `elapsed_seconds` fields.
 - Explicit `--model-dir` is zero-network and requires the exact flat five-file bundle.
+  With `--diarize`, it also requires a separate `--diarization-model-dir`.
+- The optional `diarize` stage runs after recognizer/VAD construction and before
+  transcription. CLI stage events carry its progress; `asr_events.py` stays ASR-only.
 - Output JSON is UTF-8, two-space indented, non-ASCII preserving, and newline
-  terminated. TXT equals normalized transcript text with no trailing newline.
+  terminated. Diarized segments add `speaker`; the key is absent otherwise.
+  TXT normalizes each segment, adds speaker prefixes when requested, and has
+  no trailing newline.
 - Final outputs and test evidence use staging files, flush/fsync where specified,
   and `os.replace`; preserve cleanup on success, failure, and signals.
 
@@ -82,17 +92,23 @@ construction → `transcribe` → `write_outputs`.
   a deliberate repository contract change.
 - Do not add a language option. Language comes from the model and falls back to `auto`.
 - Do not acquire models before input and output validation succeeds.
+- Do not run diarization inference in the CLI process. Keep it in the spawned
+  worker owned by `diarization.py`.
 - Do not weaken exact model filenames, warm-cache local-first behavior, output
   stem validation, atomic replacement, or signal cleanup guarantees.
-- Do not let offline E2E tests open sockets or construct real recognizer/VAD objects.
+- Do not let offline E2E tests open sockets or construct real recognizer, VAD,
+  or diarizer objects.
 
 ## UNIQUE STYLES
 
 - CLI tests inject a complete `RunnerDependencies` bundle rather than patching
   scattered production globals.
 - E2E signal tests launch `tests/e2e/signal_driver.py` at named lifecycle phases.
+  `diarize_assets` proves staged-download cleanup; `diarize` proves worker cleanup.
+- Offline CLI guards include `real_diarizers`; every guard counter must stay zero.
 - Real integration tests produce typed, hashed evidence and validate that evidence
-  separately to reject false-positive runs.
+  separately to reject false-positive runs. The binding and pipeline gates share
+  `tests/integration/real_pipeline_diarization.py` for both speaker models.
 - Oversized indivisible external probes carry an explicit `# noqa: SIZE_OK` reason.
 
 ## COMMANDS
@@ -112,7 +128,7 @@ poetry build
 ## NOTES
 
 - `ffmpeg` is a system prerequisite and is invoked even for already-compatible WAVs.
-- The two `integration` tests use real native packages, model assets, network/cache
+- The three real integration gates use native packages, model assets, network/cache
   behavior, process signals, and Linux tools; the unfiltered suite includes them.
 - `sherpa_onnx` has no complete type stubs. Basedpyright may report third-party
   warnings, but first-party errors must remain zero.
